@@ -16,3 +16,12 @@ desktop.ini
 .idea/
 *.swp
 *.swo
+
+# Python & ThrowTrim runtime artifacts
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.throwtrim_cache/
+*_trimmed/
+

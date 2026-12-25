@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ThrowTrim</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.8" />
+        <path d="M6.4 5.8C8.8 8.3 8.8 15.7 6.4 18.2" fill="none" stroke="#d9483b" stroke-width="1.8" stroke-linecap="round" />
+        <path d="M17.6 5.8C15.2 8.3 15.2 15.7 17.6 18.2" fill="none" stroke="#d9483b" stroke-width="1.8" stroke-linecap="round" />
+      </svg>
+      <span class="brand-wordmark">ThrowTrim</span>
+      <span class="session-summary" id="sessionSummary"></span>
+    </div>
+
+    <div class="topbar-actions">
+      <button type="button" class="btn btn-secondary" id="openModalBtn">Open video</button>
+      <button type="button" class="btn btn-primary" id="analyzeTopBtn" disabled>Find throws</button>
+    </div>
+  </header>
+
+  <main class="workbench">
+    <section class="stage-column" aria-label="Video and timeline">
+      <div class="stage-shell">
+        <div class="empty-stage" id="emptyStage">
+          <div class="drop-surface" id="dropSurface">
+            <h1>Drop a throwing video</h1>
+            <p class="empty-copy">
+              Open a local or NAS file directly without copying, or drop a video here.
+            </p>
+            <div class="path-row">
+              <input
+                type="text"
+                id="quickPathInput"
+                class="text-input"
+                placeholder="Paste video path (local or \\NAS\...)"
+                aria-label="Video file path"
+              />
+              <button type="button" class="btn btn-primary" id="quickPathOpenBtn">Open</button>
+            </div>
+            <div class="empty-links">
+              <button type="button" class="link-btn" id="uploadEmptyBtn">Upload file</button>
+              <button type="button" class="link-btn" id="browseEmptyBtn">Browse folders</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="video-stage hidden" id="videoStage">
+          <div class="video-frame-wrap" id="videoFrameWrap">
+            <video id="videoPlayer" playsinline preload="metadata"></video>
+            <canvas id="roiCanvas" class="roi-canvas" aria-label="Thrower Focus Zone overlay"></canvas>
+            <div class="roi-hint hidden" id="roiHint">Drag on the frame to set the Thrower Zone</div>
+          </div>
+
+          <div class="transport-bar">
+            <div class="transport-group">
+              <button type="button" class="icon-btn" id="playPauseBtn" title="Play or pause (Space)" aria-label="Play or pause">
+                <svg id="playIcon" width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <path d="M4.2 2.6L13.2 8L4.2 13.4V2.6Z" />
+                </svg>
+                <svg id="pauseIcon" class="hidden" width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <rect x="3.5" y="2.8" width="3.2" height="10.4" rx="0.8" />
+                  <rect x="9.3" y="2.8" width="3.2" height="10.4" rx="0.8" />
+                </svg>
+              </button>
+              <button type="button" class="icon-btn" id="stepBackBtn" title="Previous frame (Left arrow)" aria-label="Previous frame">-1f</button>
+              <button type="button" class="icon-btn" id="stepFwdBtn" title="Next frame (Right arrow)" aria-label="Next frame">+1f</button>
+              <span class="time-readout" id="timeReadout">00:00.00 / 00:00.00</span>
+            </div>
+
+            <div class="transport-group">
+              <div class="segmented compact" role="radiogroup" aria-label="Preview speed" id="previewSpeedGroup">
+                <button type="button" class="seg-btn" data-speed="0.5" aria-checked="false" role="radio">0.5x</button>
+                <button type="button" class="seg-btn active" data-speed="1" aria-checked="true" role="radio">1x</button>
+              </div>
+              <button type="button" class="btn btn-subtle" id="toggleDrawRoiBtn" title="Draw focus zone to ignore background people">Focus zone</button>
+              <button type="button" class="btn btn-subtle hidden" id="clearRoiBtn">Clear</button>
+              <button type="button" class="btn btn-subtle" id="addManualClipBtn" title="Add manual throw clip at playhead">+ Clip</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="progress-banner hidden" id="analysisProgress">
+        <div class="progress-copy">
+          <span id="analysisProgressText">Analyzing video...</span>
+          <span class="tabular" id="analysisProgressPct">0%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="analysisProgressFill"></div>
+        </div>
+      </div>
+
+      <section class="timeline-section" aria-label="Throw timeline">
+        <div class="timeline-head">
+          <span class="section-meta" id="timelineStats">Open a video and click Find throws</span>
+          <span class="section-meta" id="sliceSpeedMeta"></span>
+        </div>
+        <div class="timeline-canvas-wrap" id="timelineWrap">
+          <canvas id="timelineCanvas" height="118"></canvas>
+          <div class="timeline-tooltip hidden" id="timelineTooltip"></div>
+        </div>
+      </section>
+
+      <section class="clips-section" aria-label="Detected throws">
+        <div class="clips-head">
+          <h2>Throws <span class="count-muted" id="clipCountSummary">0</span></h2>
+          <div class="bulk-links">
+            <button type="button" class="link-btn" id="keepAllBtn">Keep all</button>
+            <button type="button" class="link-btn" id="skipAllBtn">Skip all</button>
+          </div>
+        </div>
+        <div class="clip-list" id="clipList">
+          <div class="clip-empty">Detected throws appear here. Click any row to preview, or drag clip edges on the timeline to trim.</div>
+        </div>
+      </section>
+    </section>
+
+    <aside class="inspector" aria-label="Trim, marker, and export settings">
+      <!-- 1. TRIM -->
+      <section class="rail-section">
+        <h2>Trim</h2>
+
+        <div class="field">
+          <div class="slider-head">
+            <label for="sensitivitySlider">Sensitivity</label>
+            <span class="slider-val" id="sensitivityVal">0.55</span>
+          </div>
+          <input type="range" id="sensitivitySlider" min="0.10" max="0.95" step="0.01" value="0.55" />
+        </div>
+
+        <div class="field">
+          <div class="slider-head">
+            <label for="minGapSlider">Min gap between throws</label>
+            <span class="slider-val" id="minGapVal">2.0 s</span>
+          </div>
+          <input type="range" id="minGapSlider" min="0.5" max="12.0" step="0.1" value="2.0" />
+        </div>
+
+        <div class="field">
+          <span class="field-label" id="tightnessLabel">Clip length</span>
+          <div class="segmented" role="radiogroup" aria-labelledby="tightnessLabel" id="tightnessGroup">
+            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-value="full_motion">Full</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="tight_mechanics">Tight</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="include_flight">Flight</button>
+          </div>
+        </div>
+
+        <details class="disclosure">
+          <summary>Scan and padding options</summary>
+          <div class="disclosure-body">
+            <div class="field">
+              <span class="field-label" id="trackingModeLabel">Tracking mode</span>
+              <div class="segmented" role="radiogroup" aria-labelledby="trackingModeLabel" id="trackingModeGroup">
+                <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-value="auto">Auto</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="roi">Zone</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="full_frame">Full</button>
+              </div>
+              <p class="field-help" id="roiStatusText">Auto locks onto the primary thrower.</p>
+            </div>
+
+            <div class="field">
+              <span class="field-label" id="backendLabel">Detection backend</span>
+              <div class="segmented" role="radiogroup" aria-labelledby="backendLabel" id="backendGroup">
+                <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-value="hybrid">Hybrid</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="pose_only">Pose</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="motion_audio">Motion</button>
+              </div>
+            </div>
+
+            <label class="switch-row" for="useAudioToggle">
+              <span>Use audio cues</span>
+              <input type="checkbox" id="useAudioToggle" class="switch-input" checked />
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+
+            <div class="field">
+              <div class="slider-head">
+                <label for="analysisFpsSlider">Scan FPS</label>
+                <span class="slider-val" id="analysisFpsVal">15 fps</span>
+              </div>
+              <input type="range" id="analysisFpsSlider" min="6" max="30" step="1" value="15" />
+            </div>
+
+            <div class="two-col">
+              <div class="field">
+                <div class="slider-head">
+                  <label for="prePadSlider">Pre-pad</label>
+                  <span class="slider-val" id="prePadVal">0.55 s</span>
+                </div>
+                <input type="range" id="prePadSlider" min="0.0" max="3.0" step="0.05" value="0.55" />
+              </div>
+              <div class="field">
+                <div class="slider-head">
+                  <label for="postPadSlider">Post-pad</label>
+                  <span class="slider-val" id="postPadVal">0.70 s</span>
+                </div>
+                <input type="range" id="postPadSlider" min="0.0" max="3.0" step="0.05" value="0.70" />
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div class="field">
+                <div class="slider-head">
+                  <label for="minDurSlider">Min clip</label>
+                  <span class="slider-val" id="minDurVal">0.7 s</span>
+                </div>
+                <input type="range" id="minDurSlider" min="0.2" max="4.0" step="0.1" value="0.7" />
+              </div>
+              <div class="field">
+                <div class="slider-head">
+                  <label for="maxDurSlider">Max clip</label>
+                  <span class="slider-val" id="maxDurVal">12.0 s</span>
+                </div>
+                <input type="range" id="maxDurSlider" min="2.0" max="25.0" step="0.5" value="12.0" />
+              </div>
+            </div>
+
+            <button type="button" class="btn btn-secondary btn-full" id="reanalyzeBtn" disabled>Re-scan video</button>
+          </div>
+        </details>
+      </section>
+
+      <!-- 2. MARKERS -->
+      <section class="rail-section">
+        <h2>Post-throw markers</h2>
+
+        <div class="field">
+          <div class="segmented" role="radiogroup" aria-label="Highlight filter mode" id="gestureFilterGroup">
+            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-value="all">All</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="include_only">Highlights</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="exclude_marked">Exclude</button>
+          </div>
+        </div>
+
+        <label class="switch-row" for="excludeGestureToggle">
+          <span>Trim marker off clip tail</span>
+          <input type="checkbox" id="excludeGestureToggle" class="switch-input" checked />
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+
+        <details class="disclosure">
+          <summary>Gestures and window</summary>
+          <div class="disclosure-body">
+            <div class="gesture-checklist" id="gestureChecklist">
+              <label class="check-row"><input type="checkbox" value="cross_overhead" checked /><span>Hands crossed overhead (X)</span></label>
+              <label class="check-row"><input type="checkbox" value="clap" checked /><span>Clap or glove slap</span></label>
+              <label class="check-row"><input type="checkbox" value="hands_up" checked /><span>Both hands raised</span></label>
+              <label class="check-row"><input type="checkbox" value="one_hand_high" checked /><span>One hand raised high</span></label>
+              <label class="check-row"><input type="checkbox" value="audio_clap" checked /><span>Sharp audio clap</span></label>
+            </div>
+
+            <div class="field">
+              <div class="slider-head">
+                <label for="gestureThresholdSlider">Marker threshold</label>
+                <span class="slider-val" id="gestureThresholdVal">0.55</span>
+              </div>
+              <input type="range" id="gestureThresholdSlider" min="0.20" max="0.95" step="0.01" value="0.55" />
+            </div>
+
+            <div class="field">
+              <div class="slider-head">
+                <label for="gestureBufferSlider">Tail cut buffer</label>
+                <span class="slider-val" id="gestureBufferVal">0.15 s</span>
+              </div>
+              <input type="range" id="gestureBufferSlider" min="0.0" max="1.2" step="0.05" value="0.15" />
+            </div>
+
+            <div class="two-col">
+              <div class="field">
+                <div class="slider-head">
+                  <label for="winStartSlider">Window start</label>
+                  <span class="slider-val" id="winStartVal">0.45 s</span>
+                </div>
+                <input type="range" id="winStartSlider" min="0.10" max="2.50" step="0.05" value="0.45" />
+              </div>
+              <div class="field">
+                <div class="slider-head">
+                  <label for="winEndSlider">Window end</label>
+                  <span class="slider-val" id="winEndVal">6.0 s</span>
+                </div>
+                <input type="range" id="winEndSlider" min="1.0" max="12.0" step="0.25" value="6.0" />
+              </div>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- 3. EXPORT -->
+      <section class="rail-section">
+        <h2>Export</h2>
+
+        <div class="field">
+          <div class="segmented" role="radiogroup" aria-label="Output mode" id="outputModeGroup">
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="individual">Clips</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="reel">Reel</button>
+            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-value="both">Both</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="segmented" role="radiogroup" aria-label="Export speed" id="exportSpeedGroup">
+            <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-value="1.0">1.0x</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="0.5">0.5x</button>
+            <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="0.25">0.25x</button>
+          </div>
+        </div>
+
+        <details class="disclosure">
+          <summary>Encoder and destination</summary>
+          <div class="disclosure-body">
+            <div class="field">
+              <span class="field-label" id="clipScopeLabel">Clip scope</span>
+              <div class="segmented" role="radiogroup" aria-labelledby="clipScopeLabel" id="clipScopeGroup">
+                <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-value="kept">Kept</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="highlights_only">Highlights</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <span class="field-label" id="encodeModeLabel">Encoder</span>
+              <div class="segmented" role="radiogroup" aria-labelledby="encodeModeLabel" id="encodeModeGroup">
+                <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-value="accurate_gpu">GPU</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="accurate_cpu">CPU</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-value="stream_copy">Copy</button>
+              </div>
+            </div>
+
+            <label class="switch-row" for="burnNumbersToggle">
+              <span>Burn clip numbers (#1, #2)</span>
+              <input type="checkbox" id="burnNumbersToggle" class="switch-input" />
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+
+            <div class="field">
+              <label class="field-label" for="outputDirInput">Output folder</label>
+              <input type="text" id="outputDirInput" class="text-input" placeholder="Default: <video>_trimmed" />
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="filenamePrefixInput">Filename prefix</label>
+              <input type="text" id="filenamePrefixInput" class="text-input" placeholder="Default: source video name" />
+            </div>
+          </div>
+        </details>
+
+        <button type="button" class="btn btn-primary btn-full" id="exportBtn" disabled>Export clips</button>
+
+        <div class="progress-banner hidden" id="exportProgress">
+          <div class="progress-copy">
+            <span id="exportProgressText">Exporting...</span>
+            <span class="tabular" id="exportProgressPct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill export-fill" id="exportProgressFill"></div>
+          </div>
+        </div>
+
+        <div class="export-results hidden" id="exportResults">
+          <div class="export-results-head">
+            <strong id="exportSummaryTitle">Export complete</strong>
+            <span class="section-meta" id="exportOutputDirText"></span>
+          </div>
+          <ul class="export-file-list" id="exportFileList"></ul>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- OPEN VIDEO / FOLDER BROWSER MODAL -->
+  <div class="modal-backdrop hidden" id="openModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="openModalTitle">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <h2 id="openModalTitle">Open video</h2>
+        <button type="button" class="icon-btn" id="closeModalBtn" aria-label="Close">Close</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="field">
+          <label class="field-label" for="modalPathInput">Open path directly (no copying)</label>
+          <div class="path-row">
+            <input type="text" id="modalPathInput" class="text-input" placeholder="E:\path\session.mov or \\NAS\..." />
+            <button type="button" class="btn btn-primary" id="modalOpenPathBtn">Open</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="browser-head">
+            <label class="field-label" for="browseDirInput">Browse folders</label>
+            <div class="bulk-links">
+              <button type="button" class="link-btn" id="browseUpBtn">Up</button>
+              <button type="button" class="link-btn" id="modalUploadTriggerBtn">Upload file</button>
+            </div>
+          </div>
+          <div class="path-row">
+            <input type="text" id="browseDirInput" class="text-input" placeholder="Folder path" />
+            <button type="button" class="btn btn-secondary" id="browseGoBtn">Go</button>
+          </div>
+          <div class="browser-list" id="browserList"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <input type="file" id="fileUploadInput" class="sr-only" accept="video/*,.mov,.MOV,.mp4,.MP4,.mkv,.m4v,.webm,.avi" />
+  <div class="toast-host" id="toastHost" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
