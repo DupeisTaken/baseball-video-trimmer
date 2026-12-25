@@ -20,11 +20,20 @@ PROXY_DIR = CACHE_ROOT / "proxies"
 UPLOAD_DIR = CACHE_ROOT / "uploads"
 MODEL_DIR = CACHE_ROOT / "models"
 
-POSE_MODEL_URL = (
-    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
-    "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
-)
-POSE_MODEL_FILENAME = "pose_landmarker_lite.task"
+POSE_MODEL_VARIANTS: dict[str, tuple[str, str]] = {
+    "full": (
+        "pose_landmarker_full.task",
+        "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+        "pose_landmarker_full/float16/latest/pose_landmarker_full.task",
+    ),
+    "lite": (
+        "pose_landmarker_lite.task",
+        "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+        "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task",
+    ),
+}
+POSE_MODEL_URL = POSE_MODEL_VARIANTS["lite"][1]
+POSE_MODEL_FILENAME = POSE_MODEL_VARIANTS["lite"][0]
 
 
 def ensure_cache_dirs() -> None:
@@ -32,37 +41,63 @@ def ensure_cache_dirs() -> None:
         d.mkdir(parents=True, exist_ok=True)
 
 
-def get_pose_model_path(auto_download: bool = True) -> Optional[Path]:
-    """Return cached MediaPipe pose landmarker .task path, downloading once if needed."""
+def get_pose_model_path(auto_download: bool = True, variant: str = "full") -> Optional[Path]:
+    """Return cached MediaPipe pose landmarker .task path, downloading once if needed.
+
+    Prefers `variant` ("full" by default for superior tracking on rotated/side-profile drills)
+    and falls back cleanly to a cached "lite" model if offline.
+    """
     ensure_cache_dirs()
-    target = MODEL_DIR / POSE_MODEL_FILENAME
-    if target.exists() and target.stat().st_size > 100_000:
-        return target
-    if not auto_download:
-        return None
-    tmp = MODEL_DIR / f"{POSE_MODEL_FILENAME}.{uuid.uuid4().hex[:8]}.tmp"
-    try:
-        req = urllib.request.Request(
-            POSE_MODEL_URL,
-            headers={"User-Agent": "ThrowTrim/1.0"},
-        )
-        with urllib.request.urlopen(req, timeout=20) as resp, open(tmp, "wb") as out:
-            shutil.copyfileobj(resp, out)
-        if tmp.exists() and tmp.stat().st_size > 100_000:
+    if variant not in POSE_MODEL_VARIANTS:
+        variant = "full"
+    order = [variant] + [v for v in ("full", "lite") if v != variant]
+
+    primary_fname, _ = POSE_MODEL_VARIANTS[variant]
+    primary_target = MODEL_DIR / primary_fname
+    if primary_target.exists() and primary_target.stat().st_size > 100_000:
+        return primary_target
+
+    # Check if an alternate cached fallback already exists (lets us use a shorter network timeout)
+    fallback_cached: Optional[Path] = None
+    for v in order[1:]:
+        cand = MODEL_DIR / POSE_MODEL_VARIANTS[v][0]
+        if cand.exists() and cand.stat().st_size > 100_000:
+            fallback_cached = cand
+            break
+
+    if auto_download:
+        dl_timeout = 8 if fallback_cached is not None else 15
+        for v in order:
+            fname, url = POSE_MODEL_VARIANTS[v]
+            target = MODEL_DIR / fname
+            if target.exists() and target.stat().st_size > 100_000:
+                return target
+            tmp = MODEL_DIR / f"{fname}.{uuid.uuid4().hex[:8]}.tmp"
             try:
-                os.replace(tmp, target)
-            except OSError:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "ThrowTrim/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=dl_timeout) as resp, open(tmp, "wb") as out:
+                    shutil.copyfileobj(resp, out)
+                if tmp.exists() and tmp.stat().st_size > 100_000:
+                    try:
+                        os.replace(tmp, target)
+                    except OSError:
+                        if target.exists() and target.stat().st_size > 100_000:
+                            return target
+                        raise
+                    return target
+            except Exception:
                 if target.exists() and target.stat().st_size > 100_000:
                     return target
-                raise
-            return target
-    except Exception:
-        if target.exists() and target.stat().st_size > 100_000:
-            return target
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-    return None
+                if fallback_cached is not None:
+                    return fallback_cached
+            finally:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+
+    return fallback_cached
 
 
 @lru_cache(maxsize=1)
@@ -489,5 +524,9 @@ def extract_audio_mono(path_str: str, sample_rate: int = 16000) -> tuple[np.ndar
     res = subprocess.run(cmd, capture_output=True, check=False)
     if res.returncode != 0 or not res.stdout:
         return np.zeros(0, dtype=np.float32), sample_rate
-    samples = np.frombuffer(res.stdout, dtype=np.float32)
+    raw = res.stdout
+    aligned_len = len(raw) - (len(raw) % 4)
+    if aligned_len <= 0:
+        return np.zeros(0, dtype=np.float32), sample_rate
+    samples = np.frombuffer(raw[:aligned_len], dtype=np.float32)
     return samples.copy(), sample_rate
