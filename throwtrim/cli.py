@@ -113,7 +113,7 @@ def _add_slice_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--pre-pad", type=float, default=0.55, help="Extra lead-in padding (s)")
     p.add_argument("--post-pad", type=float, default=0.70, help="Extra follow-through padding (s)")
     p.add_argument("--min-duration", type=float, default=0.70, help="Min clip duration (s)")
-    p.add_argument("--max-duration", type=float, default=12.0, help="Max clip duration (s)")
+    p.add_argument("--max-duration", type=float, default=16.0, help="Max clip duration (s)")
     p.add_argument(
         "--gesture-filter",
         choices=["all", "include_only", "exclude_marked"],
@@ -262,6 +262,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
             "clips": [c.model_dump() for c in clips],
             "signals_summary": {
                 "effective_backend": signals.effective_backend,
+                "model_version": signals.model_version,
                 "pose_detected_ratio": signals.pose_detected_ratio,
                 "effective_roi": signals.effective_roi.model_dump() if signals.effective_roi else None,
                 "processing_seconds": signals.processing_seconds,

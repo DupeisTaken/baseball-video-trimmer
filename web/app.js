@@ -38,7 +38,7 @@
       pre_pad: 0.55,
       post_pad: 0.7,
       min_clip_duration: 0.7,
-      max_clip_duration: 12.0,
+      max_clip_duration: 16.0,
       gesture_filter_mode: "all",
       enabled_gestures: [
         "cross_overhead",

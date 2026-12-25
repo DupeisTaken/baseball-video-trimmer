@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 TrackingMode = Literal["auto", "roi", "full_frame"]
 DetectionBackend = Literal["hybrid", "pose_only", "motion_audio"]
@@ -79,7 +79,7 @@ class SliceOptions(BaseModel):
     pre_pad: float = Field(default=0.55, ge=0.0, le=5.0)
     post_pad: float = Field(default=0.7, ge=0.0, le=5.0)
     min_clip_duration: float = Field(default=0.7, ge=0.2, le=5.0)
-    max_clip_duration: float = Field(default=12.0, ge=2.0, le=30.0)
+    max_clip_duration: float = Field(default=16.0, ge=2.0, le=30.0)
     gesture_filter_mode: GestureFilterMode = "all"
     enabled_gestures: list[GestureType] = Field(
         default_factory=lambda: [
@@ -95,6 +95,12 @@ class SliceOptions(BaseModel):
     gesture_window_end: float = Field(default=6.0, ge=1.0, le=15.0)
     exclude_gesture_from_clip: bool = True
     gesture_cut_buffer: float = Field(default=0.15, ge=0.0, le=1.5)
+
+    @model_validator(mode="after")
+    def _validate_duration_bounds(self) -> "SliceOptions":
+        if self.min_clip_duration > self.max_clip_duration:
+            self.max_clip_duration = self.min_clip_duration
+        return self
 
 
 class GestureEvent(BaseModel):
@@ -131,12 +137,14 @@ class TimelineSignals(BaseModel):
 
     times: list[float]
     throw_score: list[float]
+    activity_score: list[float] = Field(default_factory=list)
     pose_score: list[float]
     motion_score: list[float]
     audio_score: list[float]
     gesture_scores: dict[str, list[float]] = Field(default_factory=dict)
     pose_detected_ratio: float = 0.0
     effective_backend: str = "hybrid"
+    model_version: str = ""
     effective_roi: Optional[ROIBox] = None
     analysis_fps: float = 15.0
     processing_seconds: float = 0.0

@@ -32,6 +32,9 @@ throwtrim = "throwtrim.cli:main"
 [tool.setuptools.packages.find]
 include = ["throwtrim*"]
 
+[tool.setuptools.package-data]
+"throwtrim.recognition" = ["weights/*.npz"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
