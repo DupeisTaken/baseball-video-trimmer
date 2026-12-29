@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from bisect import bisect_left, insort
+from typing import Optional
 
 import numpy as np
 
@@ -46,8 +47,9 @@ def _find_throw_peaks(
     scores: np.ndarray,
     sensitivity: float,
     min_gap_s: float,
+    dt: float,
 ) -> list[int]:
-    """Detect distinct throw release peaks from the 0..1 throw_score curve."""
+    """Detect distinct throw release peaks from the 0..1 throw_score curve in O(N + K log K)."""
     n = scores.size
     if n < 3:
         return []
@@ -57,12 +59,24 @@ def _find_throw_peaks(
     threshold = float(np.clip(0.78 - 0.68 * sensitivity, 0.10, 0.85))
     prominence_min = max(0.06, threshold * 0.28)
 
-    dt = float(np.median(np.diff(times))) if n > 1 else 1.0 / 15.0
-    dt = max(dt, 1e-3)
     smooth_r = max(1, int(round(0.08 / dt)))
     smooth = smooth_1d(scores, smooth_r)
+    half_w = max(2, int(round((min_gap_s * 0.45) / dt)))
 
     candidates: list[tuple[int, float]] = []
+
+    # Check left boundary peak (index 0 or initial plateau)
+    if float(smooth[0]) >= threshold:
+        j = 0
+        while j + 1 < n and smooth[j + 1] == smooth[0]:
+            j += 1
+        if j + 1 < n and smooth[0] > smooth[j + 1]:
+            val = float(smooth[0])
+            right_min = float(np.min(smooth[0 : min(n, j + half_w + 1)]))
+            if (val - right_min) >= prominence_min or val >= threshold + 0.15:
+                candidates.append((0, val))
+
+    # Interior peaks (including plateaus)
     i = 1
     while i < n - 1:
         val = float(smooth[i])
@@ -75,7 +89,6 @@ def _find_throw_peaks(
                 j += 1
             if val > smooth[j + 1]:
                 mid = (i + j) // 2
-                half_w = max(2, int(round((min_gap_s * 0.45) / dt)))
                 left_min = float(np.min(smooth[max(0, mid - half_w) : mid + 1]))
                 right_min = float(np.min(smooth[mid : min(n, mid + half_w + 1)]))
                 prom = val - max(left_min, right_min)
@@ -85,16 +98,36 @@ def _find_throw_peaks(
                 continue
         i += 1
 
+    # Check right boundary peak (index n - 1 or trailing plateau)
+    if float(smooth[n - 1]) >= threshold:
+        j = n - 1
+        while j - 1 >= 0 and smooth[j - 1] == smooth[n - 1]:
+            j -= 1
+        if j - 1 >= 0 and smooth[n - 1] > smooth[j - 1]:
+            val = float(smooth[n - 1])
+            left_min = float(np.min(smooth[max(0, j - half_w) : n]))
+            if (val - left_min) >= prominence_min or val >= threshold + 0.15:
+                candidates.append((n - 1, val))
+
     if not candidates and float(np.max(smooth)) >= threshold:
         idx = int(np.argmax(smooth))
         candidates.append((idx, float(smooth[idx])))
 
     candidates.sort(key=lambda pair: pair[1], reverse=True)
+
+    # O(K log K) non-maximum suppression with floating-point tolerance
+    gap_tol = max(0.0, min_gap_s - 1e-4)
+    selected_times: list[float] = []
     selected: list[int] = []
     for idx, _ in candidates:
         t = float(times[idx])
-        if all(abs(t - float(times[s])) >= min_gap_s for s in selected):
-            selected.append(idx)
+        pos = bisect_left(selected_times, t)
+        if pos > 0 and (t - selected_times[pos - 1]) < gap_tol:
+            continue
+        if pos < len(selected_times) and (selected_times[pos] - t) < gap_tol:
+            continue
+        insort(selected_times, t)
+        selected.append(idx)
 
     selected.sort()
     return selected
@@ -106,11 +139,7 @@ def _find_valley_split(
     left_peak_idx: int,
     right_peak_idx: int,
 ) -> float:
-    """Find the lowest-activity valley timestamp strictly between two consecutive throw peaks.
-
-    Prevents arithmetic midpoints from chopping off a long drill windup when the previous
-    throw's follow-through ended much closer to left_peak than right_peak.
-    """
+    """Find the lowest-activity valley timestamp strictly between two consecutive throw peaks."""
     t_l = float(times[left_peak_idx])
     t_r = float(times[right_peak_idx])
     mid = (t_l + t_r) * 0.5
@@ -119,18 +148,18 @@ def _find_valley_split(
 
     lo_t = min(mid, t_l + 0.35)
     hi_t = max(mid, t_r - 0.35)
-    mask = (times >= lo_t) & (times <= hi_t)
-    idxs = np.nonzero(mask)[0]
-    if idxs.size == 0:
+    lo_i = int(np.searchsorted(times, lo_t, side="left"))
+    hi_i = int(np.searchsorted(times, hi_t, side="right"))
+    if hi_i <= lo_i:
         return mid
 
-    seg = curve[idxs]
+    seg = curve[lo_i:hi_i]
     min_val = float(np.min(seg))
-    near_min = idxs[seg <= min_val + 0.05]
-    if near_min.size == 0:
-        cand = float(times[idxs[int(np.argmin(seg))]])
+    rel_near = np.nonzero(seg <= min_val + 0.05)[0]
+    if rel_near.size == 0:
+        cand = float(times[lo_i + int(np.argmin(seg))])
     else:
-        pick = int(near_min[min(near_min.size - 1, max(0, int(near_min.size * 0.35)))])
+        pick = lo_i + int(rel_near[min(rel_near.size - 1, max(0, int(rel_near.size * 0.35)))])
         cand = float(times[pick])
     return float(np.clip(cand, t_l + 1e-3, t_r - 1e-3))
 
@@ -138,10 +167,12 @@ def _find_valley_split(
 def _walk_throw_bounds(
     times: np.ndarray,
     scores: np.ndarray,
-    activity: Optional[np.ndarray],
+    env: np.ndarray,
+    use_ml_activity: bool,
     peak_idx: int,
     duration: float,
     options: SliceOptions,
+    dt: float,
     prev_split_t: float | None,
     next_split_t: float | None,
 ) -> tuple[float, float, float, float]:
@@ -150,10 +181,7 @@ def _walk_throw_bounds(
     peak_t = float(times[peak_idx])
     peak_val = max(float(scores[peak_idx]), 0.1)
 
-    dt = float(np.median(np.diff(times))) if n > 1 else 1.0 / 15.0
-    dt = max(dt, 1e-3)
-
-    if activity is not None and activity.size == n:
+    if use_ml_activity:
         (
             act_back_th,
             act_fwd_th,
@@ -166,7 +194,6 @@ def _walk_throw_bounds(
             base_post_s,
         ) = ML_ACTIVITY_PRESETS.get(options.tightness, ML_ACTIVITY_PRESETS["full_motion"])
 
-        env = smooth_1d(activity, max(1, int(round(0.10 / dt))))
         local_act_peak = float(np.max(env[max(0, peak_idx - 4) : min(n, peak_idx + 5)]))
         back_thresh = min(act_back_th, max(0.20, local_act_peak * rel_mult))
         fwd_thresh = min(act_fwd_th, max(0.22, local_act_peak * rel_mult))
@@ -221,7 +248,6 @@ def _walk_throw_bounds(
             base_post_s,
         ) = TIGHTNESS_PRESETS.get(options.tightness, TIGHTNESS_PRESETS["full_motion"])
 
-        env = smooth_1d(scores, max(1, int(round(0.12 / dt))))
         back_thresh = max(0.06, peak_val * back_ratio)
         fwd_thresh = max(0.06, peak_val * fwd_ratio)
 
@@ -230,6 +256,8 @@ def _walk_throw_bounds(
         start_idx = peak_idx
         for i in range(peak_idx - 1, -1, -1):
             if peak_t - float(times[i]) > max_back_s:
+                break
+            if prev_split_t is not None and float(times[i]) < prev_split_t:
                 break
             if env[i] < back_thresh:
                 quiet_count += 1
@@ -243,6 +271,8 @@ def _walk_throw_bounds(
         end_idx = peak_idx
         for i in range(peak_idx + 1, n):
             if float(times[i]) - peak_t > max_fwd_s:
+                break
+            if next_split_t is not None and float(times[i]) > next_split_t:
                 break
             if env[i] < fwd_thresh:
                 quiet_count += 1
@@ -258,21 +288,32 @@ def _walk_throw_bounds(
         raw_start = max(0.0, motion_start - base_pre_s - options.pre_pad)
         raw_end = min(duration, motion_end + base_post_s + options.post_pad)
 
-    # Strictly enforce disjoint clip bounds at valley splits
-    if prev_split_t is not None:
-        raw_start = max(raw_start, prev_split_t)
-    if next_split_t is not None:
-        raw_end = min(raw_end, next_split_t)
+    lo_bound = prev_split_t if prev_split_t is not None else 0.0
+    hi_bound = next_split_t if next_split_t is not None else duration
 
-    # Enforce min_clip_duration without violating disjoint split bounds
+    # Strictly enforce disjoint clip bounds at valley splits
+    raw_start = max(raw_start, lo_bound)
+    raw_end = min(raw_end, hi_bound)
+
+    # Enforce min_clip_duration, reallocating slack if one side hits a boundary
     if raw_end - raw_start < options.min_clip_duration:
         deficit = options.min_clip_duration - (raw_end - raw_start)
-        raw_start = max(0.0, raw_start - deficit * 0.5)
-        raw_end = min(duration, raw_end + deficit * 0.5)
-        if prev_split_t is not None:
-            raw_start = max(raw_start, prev_split_t)
-        if next_split_t is not None:
-            raw_end = min(raw_end, next_split_t)
+        left_slack = max(0.0, raw_start - lo_bound)
+        right_slack = max(0.0, hi_bound - raw_end)
+        want_left = deficit * 0.5
+        want_right = deficit * 0.5
+        take_left = min(left_slack, want_left)
+        take_right = min(right_slack, want_right)
+        rem = deficit - (take_left + take_right)
+        if rem > 1e-6:
+            extra_left = min(left_slack - take_left, rem)
+            take_left += extra_left
+            rem -= extra_left
+        if rem > 1e-6:
+            extra_right = min(right_slack - take_right, rem)
+            take_right += extra_right
+        raw_start = max(lo_bound, raw_start - take_left)
+        raw_end = min(hi_bound, raw_end + take_right)
 
     # Enforce max_clip_duration by reallocating unused pre/post budget instead of over-chopping
     if raw_end - raw_start > options.max_clip_duration:
@@ -295,14 +336,15 @@ def _walk_throw_bounds(
 
 def _detect_post_throw_gestures(
     times: np.ndarray,
-    gesture_scores: dict[str, Sequence[float]],
+    gesture_arrays: dict[str, np.ndarray],
     peak_t: float,
     next_bound_t: float | None,
     duration: float,
     options: SliceOptions,
+    dt: float,
 ) -> list[GestureEvent]:
-    """Scan the post-throw window after peak_t for any enabled highlight marker gestures."""
-    if not options.enabled_gestures or times.size == 0:
+    """Scan the post-throw window after peak_t using O(log N + window) slices."""
+    if not options.enabled_gestures or not gesture_arrays or times.size == 0:
         return []
 
     win_start = peak_t + options.gesture_window_start
@@ -313,31 +355,27 @@ def _detect_post_throw_gestures(
     if win_end <= win_start:
         return []
 
-    mask = (times >= win_start) & (times <= win_end)
-    idxs = np.nonzero(mask)[0]
-    if idxs.size == 0:
+    lo_i = int(np.searchsorted(times, win_start, side="left"))
+    hi_i = int(np.searchsorted(times, win_end, side="right"))
+    if hi_i <= lo_i:
         return []
 
-    dt = float(np.median(np.diff(times))) if times.size > 1 else 1.0 / 15.0
-    dt = max(dt, 1e-3)
+    seg_times = times[lo_i:hi_i]
     thresh = options.gesture_threshold
     events: list[GestureEvent] = []
 
     for g_name in options.enabled_gestures:
-        raw_series = gesture_scores.get(g_name)
-        if not raw_series or len(raw_series) != times.size:
+        arr = gesture_arrays.get(g_name)
+        if arr is None:
             continue
 
-        arr = np.asarray(raw_series, dtype=np.float32)
-        segment = arr[idxs]
-        seg_times = times[idxs]
-
+        segment = arr[lo_i:hi_i]
         above = segment >= thresh
         if not np.any(above):
             continue
 
         min_dur = GESTURE_MIN_DURATION.get(g_name, 0.15)
-        best_run: tuple[int, int, float] | None = None
+        qualifying_runs: list[tuple[int, int, float]] = []
         run_start: int | None = None
 
         for j in range(segment.size):
@@ -348,8 +386,7 @@ def _detect_post_throw_gestures(
                 run_dur = float(seg_times[run_end] - seg_times[run_start]) + dt
                 run_peak = float(np.max(segment[run_start : run_end + 1]))
                 if run_dur >= min_dur or (min_dur <= 0.10 and run_peak >= min(0.95, thresh + 0.25)):
-                    if best_run is None or run_peak > best_run[2]:
-                        best_run = (run_start, run_end, run_peak)
+                    qualifying_runs.append((run_start, run_end, run_peak))
                 run_start = None
 
         if run_start is not None:
@@ -357,16 +394,20 @@ def _detect_post_throw_gestures(
             run_dur = float(seg_times[run_end] - seg_times[run_start]) + dt
             run_peak = float(np.max(segment[run_start : run_end + 1]))
             if run_dur >= min_dur or (min_dur <= 0.10 and run_peak >= min(0.95, thresh + 0.25)):
-                if best_run is None or run_peak > best_run[2]:
-                    best_run = (run_start, run_end, run_peak)
+                qualifying_runs.append((run_start, run_end, run_peak))
 
-        if best_run is not None:
-            s_i, e_i, conf = best_run
-            local_peak_i = s_i + int(np.argmax(segment[s_i : e_i + 1]))
-            onset_i = s_i
+        if qualifying_runs:
+            # Preserve the earliest valid onset for tail trimming while reporting peak confidence
+            earliest_run = qualifying_runs[0]
+            best_run = max(qualifying_runs, key=lambda r: r[2])
+
+            onset_i = earliest_run[0]
             onset_thresh = thresh * 0.5
             while onset_i > 0 and segment[onset_i - 1] >= onset_thresh:
                 onset_i -= 1
+
+            local_peak_i = best_run[0] + int(np.argmax(segment[best_run[0] : best_run[1] + 1]))
+            end_i = max(earliest_run[1], best_run[1])
 
             events.append(
                 GestureEvent(
@@ -374,8 +415,8 @@ def _detect_post_throw_gestures(
                     label=GESTURE_LABELS.get(g_name, g_name),
                     start_time=round(float(seg_times[onset_i]), 3),
                     peak_time=round(float(seg_times[local_peak_i]), 3),
-                    end_time=round(float(seg_times[e_i]), 3),
-                    confidence=round(float(conf), 3),
+                    end_time=round(float(seg_times[end_i]), 3),
+                    confidence=round(float(best_run[2]), 3),
                 )
             )
 
@@ -398,10 +439,14 @@ def slice_throws(
     if eff_duration <= 0.0:
         return []
 
+    n = times.size
+    dt = float(np.median(np.diff(times))) if n > 1 else 1.0 / 15.0
+    dt = max(dt, 1e-3)
+
     use_ml_activity = bool(
         signals.model_version
         and signals.activity_score
-        and len(signals.activity_score) == times.size
+        and len(signals.activity_score) == n
     )
     activity_arr: Optional[np.ndarray] = (
         np.asarray(signals.activity_score, dtype=np.float32) if use_ml_activity else None
@@ -409,25 +454,39 @@ def slice_throws(
 
     pose_arr = (
         np.asarray(signals.pose_score, dtype=np.float32)
-        if len(signals.pose_score) == times.size
+        if len(signals.pose_score) == n
         else np.zeros_like(scores)
     )
     motion_arr = (
         np.asarray(signals.motion_score, dtype=np.float32)
-        if len(signals.motion_score) == times.size
+        if len(signals.motion_score) == n
         else np.zeros_like(scores)
     )
     audio_arr = (
         np.asarray(signals.audio_score, dtype=np.float32)
-        if len(signals.audio_score) == times.size
+        if len(signals.audio_score) == n
         else np.zeros_like(scores)
     )
+
+    # Hoist gesture NumPy conversions once per re-slice (instead of per throw)
+    gesture_arrays: dict[str, np.ndarray] = {}
+    for g_name in options.enabled_gestures:
+        raw_series = signals.gesture_scores.get(g_name)
+        if raw_series and len(raw_series) == n:
+            gesture_arrays[g_name] = np.asarray(raw_series, dtype=np.float32)
+
+    # Hoist envelope smoothing once per re-slice
+    if use_ml_activity and activity_arr is not None:
+        env = smooth_1d(activity_arr, max(1, int(round(0.10 / dt)))).astype(np.float32)
+    else:
+        env = smooth_1d(scores, max(1, int(round(0.12 / dt)))).astype(np.float32)
 
     peak_indices = _find_throw_peaks(
         times=times,
         scores=scores,
         sensitivity=options.sensitivity,
         min_gap_s=options.min_throw_gap,
+        dt=dt,
     )
 
     # Pre-compute valley splits between consecutive detected throw peaks
@@ -446,10 +505,12 @@ def slice_throws(
             _walk_throw_bounds(
                 times=times,
                 scores=scores,
-                activity=activity_arr,
+                env=env,
+                use_ml_activity=use_ml_activity,
                 peak_idx=peak_idx,
                 duration=eff_duration,
                 options=options,
+                dt=dt,
                 prev_split_t=prev_split_t,
                 next_split_t=next_split_t,
             )
@@ -468,11 +529,12 @@ def slice_throws(
 
         gestures = _detect_post_throw_gestures(
             times=times,
-            gesture_scores=signals.gesture_scores,
+            gesture_arrays=gesture_arrays,
             peak_t=peak_t,
             next_bound_t=next_bound_t,
             duration=eff_duration,
             options=options,
+            dt=dt,
         )
 
         is_highlight = len(gestures) > 0
@@ -482,11 +544,9 @@ def slice_throws(
         if options.exclude_gesture_from_clip and gestures:
             earliest_gesture_start = min(g.start_time for g in gestures)
             min_tail = peak_t + 0.35
-            # In ML mode when gesture_filter_mode == "all", protect active follow-through from
-            # premature cuts caused by follow-through arm recoil triggering `one_hand_high`.
             if activity_arr is not None and options.gesture_filter_mode == "all":
                 g_idx = int(np.searchsorted(times, earliest_gesture_start))
-                g_idx = min(max(g_idx, 0), times.size - 1)
+                g_idx = min(max(g_idx, 0), n - 1)
                 if float(activity_arr[g_idx]) >= 0.50:
                     min_tail = max(min_tail, min(raw_end, m_end))
             cut_cap = max(
@@ -522,7 +582,7 @@ def slice_throws(
                 reason = "Kept"
 
         w_lo = max(0, peak_idx - 3)
-        w_hi = min(times.size, peak_idx + 4)
+        w_hi = min(n, peak_idx + 4)
 
         safe_end = min(eff_duration, max(raw_start + 0.10, final_end))
         clips.append(

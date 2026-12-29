@@ -81,13 +81,15 @@ def score_pose_gestures(
                 apart_s = float(np.clip((wr_dx / sh_w - 0.50) / 0.50, 0.0, 1.0))
                 gestures["hands_up"][i] = float(np.clip(elev_s * head_s * apart_s, 0.0, 1.0))
 
-        # 3. one_hand_high: one hand raised high above head, other clearly low
+        # 3. one_hand_high: one hand raised clearly above head, other clearly low
         hi_above_sh = max(lw_above_sh, rw_above_sh)
         lo_above_sh = min(lw_above_sh, rw_above_sh)
-        if hi_above_sh > 0.42 and lo_above_sh < 0.05:
-            hi_s = float(np.clip((hi_above_sh - 0.42) / 0.45, 0.0, 1.0))
-            lo_s = float(np.clip((0.08 - lo_above_sh) / 0.35, 0.0, 1.0))
-            gestures["one_hand_high"][i] = float(np.clip(hi_s * lo_s, 0.0, 1.0))
+        hi_above_head = max(lw_above_head, rw_above_head)
+        if hi_above_sh > 0.48 and hi_above_head > 0.10 and lo_above_sh < 0.02:
+            hi_s = float(np.clip((hi_above_sh - 0.48) / 0.45, 0.0, 1.0))
+            head_s = float(np.clip((hi_above_head - 0.05) / 0.30, 0.0, 1.0))
+            lo_s = float(np.clip((0.05 - lo_above_sh) / 0.35, 0.0, 1.0))
+            gestures["one_hand_high"][i] = float(np.clip(hi_s * head_s * lo_s, 0.0, 1.0))
 
         # 4. clap: wrists converge tightly in front of chest WITH active closing motion
         in_chest_zone = (-0.75 < lw_above_sh < 0.25) and (-0.75 < rw_above_sh < 0.25)
@@ -168,10 +170,10 @@ def detect_silhouette_gestures(
 
         chest = fg[chest_y0:chest_y1, roi_w // 4 : (3 * roi_w) // 4]
         chest_mass = float(np.mean(chest)) if chest.size > 0 else 0.0
-        if audio_clap[i] > 0.35:
-            out["clap"][i] = float(
-                np.clip(audio_clap[i] * 0.95 + 0.15 * (chest_mass > prev_chest_mass), 0.0, 1.0)
-            )
+        # Require visual chest motion alongside audio so audio-only claps stay in `audio_clap`
+        visual_chest_impulse = chest_mass > max(0.04, prev_chest_mass + 0.015)
+        if visual_chest_impulse and audio_clap[i] > 0.35:
+            out["clap"][i] = float(np.clip(audio_clap[i] * 0.70 + min(0.30, chest_mass * 1.5), 0.0, 1.0))
         prev_chest_mass = chest_mass
 
     for k in ("cross_overhead", "hands_up", "one_hand_high"):
@@ -185,18 +187,23 @@ def fuse_audio_clap(
     dt: float,
     pose_detected_ratio: float,
 ) -> None:
-    """Fuse near-camera audio clap impulses into visual clap scores in-place."""
+    """Reinforce visually-supported clap scores with synchronized audio claps in-place.
+
+    Never promotes standalone audio impulses into the visual `clap` channel without visual
+    support, so disabling `audio_clap` reliably excludes audio-only highlights.
+    """
+    _ = pose_detected_ratio
     n = audio_clap.size
     clap_win = max(1, int(round(0.18 / max(dt, 1e-3))))
     if not np.any(audio_clap > 0.2):
         return
     boosted = pose_gestures["clap"].copy()
     for i in range(n):
+        if pose_gestures["clap"][i] <= 0.25:
+            continue
         lo = max(0, i - clap_win)
         hi = min(n, i + clap_win + 1)
         local_aud = float(np.max(audio_clap[lo:hi]))
-        if pose_gestures["clap"][i] > 0.25 and local_aud > 0.25:
+        if local_aud > 0.25:
             boosted[i] = min(1.0, pose_gestures["clap"][i] * 0.7 + local_aud * 0.55)
-        elif pose_detected_ratio < 0.25 and local_aud > 0.55:
-            boosted[i] = max(boosted[i], local_aud * 0.85)
     pose_gestures["clap"] = boosted.astype(np.float32)

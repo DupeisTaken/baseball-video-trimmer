@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, Optional
@@ -10,8 +11,14 @@ import numpy as np
 
 from ..models import AnalyzeOptions, ROIBox, TimelineSignals, VideoInfo
 from .audio import AudioSignals, compute_audio_signals
-from .features import FEATURE_DIM, extract_frame_features
-from .frames import compute_scaled_dims, iter_analysis_frames, running_baseline, smooth_1d
+from .features import FEATURE_DIM, FEATURE_SCHEMA_V1, extract_frame_features
+from .frames import (
+    VideoDecodeError,
+    compute_scaled_dims,
+    iter_analysis_frames,
+    running_baseline,
+    smooth_1d,
+)
 from .gestures import (
     GESTURE_KEYS,
     detect_silhouette_gestures,
@@ -27,6 +34,9 @@ from .pose import (
     extract_pose_frame,
     select_primary_track,
 )
+
+# Cap in-memory thumbnail cache at ~48 MB so hour-long 15fps recordings stay bounded
+MAX_THUMB_CACHE_BYTES = 48 * 1024 * 1024
 
 
 @dataclass
@@ -45,6 +55,7 @@ class ExtractedVideoData:
     missing_pose_mask: np.ndarray
     effective_roi: Optional[ROIBox]
     processing_seconds: float
+    feature_schema_version: str = FEATURE_SCHEMA_V1
 
 
 def _roi_to_thumb_px(
@@ -85,24 +96,46 @@ def _compute_localized_motion(
     return local_motion, hi_fracs
 
 
-def extract_video_data(
+def _compute_grid_roi_motion(
+    grid_energy_history: list[np.ndarray],
+    grid_hi_frac_history: list[np.ndarray],
+    roi_box: ROIBox,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Approximate localized ROI motion from compact (R, C) spatial motion grids in O(1) RAM."""
+    grid_e = np.stack(grid_energy_history, axis=0)  # (N, R, C)
+    grid_h = np.stack(grid_hi_frac_history, axis=0)  # (N, R, C)
+    _n, rows, cols = grid_e.shape
+    weights = np.zeros((rows, cols), dtype=np.float32)
+    rx0, ry0 = roi_box.x, roi_box.y
+    rx1, ry1 = roi_box.x + roi_box.w, roi_box.y + roi_box.h
+    for r in range(rows):
+        cy0, cy1 = r / float(rows), (r + 1) / float(rows)
+        oy = max(0.0, min(ry1, cy1) - max(ry0, cy0))
+        for c in range(cols):
+            cx0, cx1 = c / float(cols), (c + 1) / float(cols)
+            ox = max(0.0, min(rx1, cx1) - max(rx0, cx0))
+            weights[r, c] = ox * oy
+    w_sum = float(np.sum(weights))
+    if w_sum <= 1e-6:
+        weights[:] = 1.0 / float(rows * cols)
+    else:
+        weights /= w_sum
+    motion = np.tensordot(grid_e, weights, axes=([1, 2], [0, 1])).astype(np.float32)
+    hi_frac = np.tensordot(grid_h, weights, axes=([1, 2], [0, 1])).astype(np.float32)
+    return motion, hi_frac
+
+
+def _run_frame_pass(
     video: VideoInfo,
     options: AnalyzeOptions,
-    progress_cb: Optional[Callable[[float, str], None]] = None,
-) -> ExtractedVideoData:
-    """Decode video, track primary thrower pose, extract motion/audio cues and 40-dim features."""
-    t_start = time.perf_counter()
-
-    if progress_cb:
-        progress_cb(0.02, "Preparing video and pose tracker...")
-
-    an_w, an_h = compute_scaled_dims(video.display_width, video.display_height, options.max_width)
-    est_frames = max(1, int(math.ceil(max(video.duration, 0.5) * options.analysis_fps)))
-
-    explicit_roi: Optional[ROIBox] = options.roi.clamped() if options.roi is not None else None
-    if options.tracking_mode == "roi" and explicit_roi is None:
-        explicit_roi = ROIBox(x=0.15, y=0.08, w=0.70, h=0.88)
-
+    explicit_roi: Optional[ROIBox],
+    an_w: int,
+    an_h: int,
+    est_frames: int,
+    prefer_cuda: bool,
+    progress_cb: Optional[Callable[[float, str], None]],
+    cancel_event: Optional[threading.Event],
+):
     use_pose = options.detection_backend in ("hybrid", "pose_only")
     landmarker = None
     mp = None
@@ -112,12 +145,24 @@ def extract_video_data(
         landmarker, mp = create_pose_landmarker(num_poses=num_poses)
         pose_available = landmarker is not None
 
-    grid_cols, grid_rows = 3, 2
+    grid_cols, grid_rows = 6, 4
     grid_energy_history: list[np.ndarray] = []
+    grid_hi_frac_history: list[np.ndarray] = []
+
+    # Bound thumbnail storage cleanly for long recordings
     thumb_w, thumb_h = compute_scaled_dims(an_w, an_h, 160)
+    per_thumb_bytes = thumb_w * thumb_h
+    retain_thumbs = (est_frames * per_thumb_bytes) <= MAX_THUMB_CACHE_BYTES
+    if not retain_thumbs:
+        # Shrink thumbnail dimensions if a compact 80px thumbnail fits within budget
+        small_w, small_h = compute_scaled_dims(an_w, an_h, 80)
+        if (est_frames * small_w * small_h) <= MAX_THUMB_CACHE_BYTES:
+            thumb_w, thumb_h = small_w, small_h
+            retain_thumbs = True
 
     times_list: list[float] = []
     frames_gray_thumb: list[np.ndarray] = []
+    thumb_bytes_used = 0
     roi_motion_raw: list[float] = []
     roi_hi_frac_raw: list[float] = []
     tracks: list[PersonTrack] = []
@@ -144,14 +189,27 @@ def extract_video_data(
         px0, py0, px1, py1 = 0, 0, an_w, an_h
 
     try:
-        for idx, t_s, rgb in iter_analysis_frames(video, options.analysis_fps, options.max_width):
+        for idx, t_s, rgb in iter_analysis_frames(
+            video,
+            options.analysis_fps,
+            options.max_width,
+            prefer_cuda=prefer_cuda,
+            cancel_event=cancel_event,
+        ):
             times_list.append(round(t_s, 4))
 
             gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
             gray_blur = cv2.GaussianBlur(gray, (5, 5), 0)
-            frames_gray_thumb.append(
-                cv2.resize(gray, (thumb_w, thumb_h), interpolation=cv2.INTER_AREA)
-            )
+            if retain_thumbs:
+                if thumb_bytes_used + thumb_w * thumb_h <= MAX_THUMB_CACHE_BYTES:
+                    frames_gray_thumb.append(
+                        cv2.resize(gray, (thumb_w, thumb_h), interpolation=cv2.INTER_AREA)
+                    )
+                    thumb_bytes_used += thumb_w * thumb_h
+                else:
+                    # Exceeded runtime budget (e.g. unknown duration turned out to be >1hr)
+                    frames_gray_thumb.clear()
+                    retain_thumbs = False
 
             if prev_gray_blur is not None:
                 diff = cv2.absdiff(gray_blur, prev_gray_blur)
@@ -169,17 +227,29 @@ def extract_video_data(
                     roi_hi_frac_raw.append(0.0)
 
                 cell_e = np.zeros((grid_rows, grid_cols), dtype=np.float32)
+                cell_h = np.zeros((grid_rows, grid_cols), dtype=np.float32)
                 ch = max(1, an_h // grid_rows)
                 cw = max(1, an_w // grid_cols)
                 for r in range(grid_rows):
+                    r0 = r * ch
+                    r1 = an_h if r == grid_rows - 1 else (r + 1) * ch
                     for c in range(grid_cols):
-                        cell = diff_clean[r * ch : (r + 1) * ch, c * cw : (c + 1) * cw]
-                        cell_e[r, c] = float(np.mean(cell)) if cell.size > 0 else 0.0
+                        c0 = c * cw
+                        c1 = an_w if c == grid_cols - 1 else (c + 1) * cw
+                        cell = diff_clean[r0:r1, c0:c1]
+                        if cell.size > 0:
+                            c_hi = float(np.mean(cell > 25.0))
+                            c_mean = float(np.mean(cell))
+                            c_hi_e = float(np.mean(cell[cell > 25.0])) if c_hi > 0.0 else 0.0
+                            cell_e[r, c] = c_mean * 0.6 + c_hi_e * c_hi * 2.2
+                            cell_h[r, c] = c_hi
                 grid_energy_history.append(cell_e)
+                grid_hi_frac_history.append(cell_h)
             else:
                 roi_motion_raw.append(0.0)
                 roi_hi_frac_raw.append(0.0)
                 grid_energy_history.append(np.zeros((grid_rows, grid_cols), dtype=np.float32))
+                grid_hi_frac_history.append(np.zeros((grid_rows, grid_cols), dtype=np.float32))
 
             prev_gray_blur = gray_blur
 
@@ -218,24 +288,102 @@ def extract_video_data(
             except Exception:
                 pass
 
+    return (
+        times_list,
+        frames_gray_thumb,
+        thumb_w,
+        thumb_h,
+        roi_motion_raw,
+        roi_hi_frac_raw,
+        grid_energy_history,
+        grid_hi_frac_history,
+        tracks,
+        frames_with_any_pose,
+        pose_available,
+    )
+
+
+def extract_video_data(
+    video: VideoInfo,
+    options: AnalyzeOptions,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    feature_schema_version: str = FEATURE_SCHEMA_V1,
+    cancel_event: Optional[threading.Event] = None,
+) -> ExtractedVideoData:
+    """Decode video, track primary thrower pose, extract motion/audio cues and 40-dim features."""
+    t_start = time.perf_counter()
+
+    if progress_cb:
+        progress_cb(0.02, "Preparing video and pose tracker...")
+
+    an_w, an_h = compute_scaled_dims(video.display_width, video.display_height, options.max_width)
+    est_frames = max(1, int(math.ceil(max(video.duration, 0.5) * options.analysis_fps)))
+
+    # Apply explicit ROI strictly in `roi` mode so stale ROIs never pollute `auto` or `full_frame`
+    explicit_roi: Optional[ROIBox] = (
+        options.roi.clamped() if (options.tracking_mode == "roi" and options.roi is not None) else None
+    )
+    if options.tracking_mode == "roi" and explicit_roi is None:
+        explicit_roi = ROIBox(x=0.15, y=0.08, w=0.70, h=0.88)
+
+    use_cuda_first = video.rotation == 0 and (video.display_width >= 1920 or video.is_high_fps)
+    try:
+        (
+            times_list,
+            frames_gray_thumb,
+            thumb_w,
+            thumb_h,
+            roi_motion_raw,
+            roi_hi_frac_raw,
+            grid_energy_history,
+            grid_hi_frac_history,
+            tracks,
+            frames_with_any_pose,
+            pose_available,
+        ) = _run_frame_pass(
+            video=video,
+            options=options,
+            explicit_roi=explicit_roi,
+            an_w=an_w,
+            an_h=an_h,
+            est_frames=est_frames,
+            prefer_cuda=use_cuda_first,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+    except VideoDecodeError:
+        if not use_cuda_first or (cancel_event is not None and cancel_event.is_set()):
+            raise
+        if progress_cb:
+            progress_cb(0.04, "CUDA decode interrupted; restarting cleanly on CPU...")
+        (
+            times_list,
+            frames_gray_thumb,
+            thumb_w,
+            thumb_h,
+            roi_motion_raw,
+            roi_hi_frac_raw,
+            grid_energy_history,
+            grid_hi_frac_history,
+            tracks,
+            frames_with_any_pose,
+            pose_available,
+        ) = _run_frame_pass(
+            video=video,
+            options=options,
+            explicit_roi=explicit_roi,
+            an_w=an_w,
+            an_h=an_h,
+            est_frames=est_frames,
+            prefer_cuda=False,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+
     n = len(times_list)
     times = np.asarray(times_list, dtype=np.float64)
     if n == 0:
-        empty = np.zeros(0, dtype=np.float32)
-        return ExtractedVideoData(
-            times=times,
-            features=np.zeros((0, FEATURE_DIM), dtype=np.float32),
-            pose_score=empty,
-            motion_score=empty,
-            motion_hi_frac=empty,
-            audio=AudioSignals(empty, empty, empty, empty, empty),
-            pose_gestures={k: empty for k in ("cross_overhead", "clap", "hands_up", "one_hand_high")},
-            pose_detected_ratio=0.0,
-            pose_available=pose_available,
-            missing_pose_mask=np.zeros(0, dtype=np.bool_),
-            effective_roi=explicit_roi,
-            processing_seconds=round(time.perf_counter() - t_start, 3),
-        )
+        raise VideoDecodeError(f"Decoded 0 frames from {video.filename}")
 
     dt = float(np.median(np.diff(times))) if n > 1 else 1.0 / options.analysis_fps
 
@@ -270,13 +418,25 @@ def extract_video_data(
 
     if explicit_roi is None and effective_roi is not None and options.tracking_mode == "auto":
         roi_thumb_px = _roi_to_thumb_px(effective_roi, thumb_w, thumb_h)
-        motion_raw, motion_hi_frac = _compute_localized_motion(frames_gray_thumb, roi_thumb_px)
+        if len(frames_gray_thumb) == n:
+            motion_raw, motion_hi_frac = _compute_localized_motion(frames_gray_thumb, roi_thumb_px)
+        else:
+            motion_raw, motion_hi_frac = _compute_grid_roi_motion(
+                grid_energy_history, grid_hi_frac_history, effective_roi
+            )
     elif explicit_roi is None and options.tracking_mode == "auto" and grid_energy_history:
         grid_stack = np.stack(grid_energy_history, axis=0)
-        col_series = np.mean(grid_stack, axis=1)
+        # Group 6 grid columns into 3 horizontal thirds for legacy zone selection
+        n_g, _r_g, c_g = grid_stack.shape
+        thirds = 3
+        col_series = np.zeros((n_g, thirds), dtype=np.float32)
+        for t_i in range(thirds):
+            c0 = (t_i * c_g) // thirds
+            c1 = ((t_i + 1) * c_g) // thirds
+            col_series[:, t_i] = np.mean(grid_stack[:, :, c0:c1], axis=(1, 2))
         best_col = 0
         best_burst = -1.0
-        for c in range(grid_cols):
+        for c in range(thirds):
             s = col_series[:, c]
             med = float(np.percentile(s, 45)) + 0.15
             p98 = float(np.percentile(s, 98))
@@ -286,9 +446,9 @@ def extract_video_data(
                 best_col = c
         motion_raw = col_series[:, best_col].astype(np.float32)
         motion_hi_frac = np.asarray(roi_hi_frac_raw, dtype=np.float32)
-        cw = max(1, an_w // grid_cols)
+        cw = max(1, an_w // thirds)
         ex0 = best_col * cw
-        ex1 = an_w if best_col == grid_cols - 1 else (best_col + 1) * cw
+        ex1 = an_w if best_col == thirds - 1 else (best_col + 1) * cw
         effective_roi = ROIBox(
             x=round(ex0 / float(an_w), 3),
             y=0.05,
@@ -320,6 +480,12 @@ def extract_video_data(
     m_p99 = float(np.percentile(motion_burst, 99.0)) if n > 0 else 0.0
     motion_score = np.clip(motion_burst / max(1.8, m_p99), 0.0, 1.0).astype(np.float32)
 
+    aspect_ratio = (
+        float(video.display_width) / float(max(1, video.display_height))
+        if video.display_width > 0 and video.display_height > 0
+        else 1.0
+    )
+
     # Extract 40-dim kinematic + motion + audio features + heuristic pose score
     features, pose_score = extract_frame_features(
         times=times,
@@ -327,6 +493,8 @@ def extract_video_data(
         motion_score=motion_score,
         motion_hi_frac=motion_hi_frac,
         audio=audio,
+        aspect_ratio=aspect_ratio,
+        schema_version=feature_schema_version,
     )
 
     # Post-throw marker gestures
@@ -345,7 +513,7 @@ def extract_video_data(
         if 0 <= i < n:
             missing_pose_mask[i] = False
 
-    if np.any(missing_pose_mask):
+    if np.any(missing_pose_mask) and len(frames_gray_thumb) == n:
         sil_gestures = detect_silhouette_gestures(frames_gray_thumb, roi_thumb_px, audio.clap)
         for k in ("cross_overhead", "clap", "hands_up", "one_hand_high"):
             pose_gestures[k] = np.where(
@@ -369,6 +537,7 @@ def extract_video_data(
         missing_pose_mask=missing_pose_mask,
         effective_roi=effective_roi,
         processing_seconds=round(time.perf_counter() - t_start, 3),
+        feature_schema_version=feature_schema_version,
     )
 
 
@@ -378,7 +547,6 @@ def _compute_heuristic_throw_score(
     has_usable_audio: bool,
 ) -> tuple[np.ndarray, str]:
     """Improved fallback heuristic score when ML model is disabled or pose is unavailable."""
-    n = data.times.size
     pose_score = data.pose_score
     motion_score = data.motion_score
     audio_score = data.audio.throw_score
@@ -401,8 +569,6 @@ def _compute_heuristic_throw_score(
         else:
             combined = 0.72 * pose_score + 0.28 * motion_score
         synergy = np.sqrt(np.maximum(0.0, pose_score * motion_score)) * 0.22
-        # Never allow pose-dropout walk-backs to blindly trigger a 0.6+ motion floor!
-        # Require strong pose OR strong synchronized motion+audio cue when pose dropped briefly.
         audio_gated_floor = np.where(
             data.missing_pose_mask & (audio_score >= 0.35),
             0.52 * motion_score + 0.25 * audio_score,
@@ -433,28 +599,21 @@ def analyze_video(
     options: AnalyzeOptions,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     model_override: Optional[ThrowTCN] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> TimelineSignals:
     """Run modular pose + motion + audio + trained TCN throw recognition."""
     t_start = time.perf_counter()
-    data = extract_video_data(video, options, progress_cb=progress_cb)
-    n = data.times.size
+    model = model_override if model_override is not None else load_default_model()
+    schema_ver = model.config.feature_schema_version if model is not None else FEATURE_SCHEMA_V1
 
-    if n == 0:
-        return TimelineSignals(
-            times=[],
-            throw_score=[],
-            activity_score=[],
-            pose_score=[],
-            motion_score=[],
-            audio_score=[],
-            gesture_scores={k: [] for k in GESTURE_KEYS},
-            pose_detected_ratio=0.0,
-            effective_backend=options.detection_backend,
-            model_version="",
-            effective_roi=data.effective_roi,
-            analysis_fps=options.analysis_fps,
-            processing_seconds=round(time.perf_counter() - t_start, 3),
-        )
+    data = extract_video_data(
+        video,
+        options,
+        progress_cb=progress_cb,
+        feature_schema_version=schema_ver,
+        cancel_event=cancel_event,
+    )
+    n = data.times.size
 
     dt = float(np.median(np.diff(data.times))) if n > 1 else 1.0 / options.analysis_fps
     has_usable_audio = bool(
@@ -464,25 +623,23 @@ def analyze_video(
     if progress_cb:
         progress_cb(0.92, "Scoring throws with temporal recognition model...")
 
-    model = model_override if model_override is not None else load_default_model()
     model_version = ""
     activity_score = np.zeros(n, dtype=np.float32)
 
     use_ml = (
         model is not None
+        and model.config.feature_schema_version == data.feature_schema_version
         and options.detection_backend == "hybrid"
         and data.pose_available
         and data.pose_detected_ratio >= 0.15
     )
 
     if use_ml and model is not None:
-        release_prob, activity_prob = model.predict(data.features)
+        release_prob, activity_prob = model.predict(data.features, times=data.times)
         heur_score, _ = _compute_heuristic_throw_score(data, options, has_usable_audio)
-        # Out-of-distribution safety fallback: if the temporal model abstains across the entire
-        # video (max release prob < 0.35) while synchronized pose/motion/audio cues see strong
-        # throws AND either pose lock is partial (<0.65) or motion+audio strongly agree
-        # (prevents overriding legitimate ML rejection on high-pose zero-throw warmup videos).
-        sync_mot_aud = float(np.max(data.motion_score * data.audio.throw_score)) if has_usable_audio else 0.0
+        sync_mot_aud = (
+            float(np.max(data.motion_score * data.audio.throw_score)) if has_usable_audio else 0.0
+        )
         ood_evidence = (data.pose_detected_ratio < 0.65) or (sync_mot_aud >= 0.40)
         if float(np.max(release_prob)) < 0.35 and float(np.max(heur_score)) >= 0.68 and ood_evidence:
             use_ml = False
@@ -502,14 +659,11 @@ def analyze_video(
         throw_score, effective_backend = _compute_heuristic_throw_score(
             data, options, has_usable_audio
         )
-        # Heuristic activity envelope combines smoothed pose & motion activity
         activity_score = smooth_1d(
             np.clip(0.65 * data.pose_score + 0.35 * data.motion_score, 0.0, 1.0),
             max(1, int(round(0.25 / max(dt, 1e-3)))),
         ).astype(np.float32)
 
-    # Suppress phantom peaks caused by overhead marker gestures in heuristic mode
-    # (Skip in ML mode to avoid train/serve skew and avoid suppressing high-arm windup drills)
     if not use_ml:
         overhead_g = np.maximum(
             data.pose_gestures["cross_overhead"], data.pose_gestures["hands_up"]
@@ -524,7 +678,6 @@ def analyze_video(
                     g_mask[lo_g:hi_g] = np.maximum(g_mask[lo_g:hi_g], overhead_g[i])
             throw_score = throw_score * (1.0 - 0.65 * g_mask)
 
-    # Light temporal smoothing (preserve calibrated probabilities for ML model; normalize only heuristic)
     throw_score = smooth_1d(throw_score, max(1, int(round(0.06 / max(dt, 1e-3))))).astype(np.float32)
     if not use_ml:
         max_ts = float(np.max(throw_score))

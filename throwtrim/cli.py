@@ -3,13 +3,15 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import os
 import sys
+import uuid
 import webbrowser
 from pathlib import Path
 from typing import Optional, Sequence
 
 from .detector import analyze_video
-from .exporter import export_session_clips
+from .exporter import _paths_collide, _sanitize_prefix, export_session_clips_detailed
 from .media import probe_video
 from .models import (
     AnalyzeOptions,
@@ -230,12 +232,23 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
     an_opts, sl_opts = _build_options(args)
+    video_path = Path(args.video).expanduser()
+    if args.json_out:
+        out_p = Path(args.json_out).expanduser()
+        if _paths_collide(video_path, out_p):
+            print(
+                f"Refusing to write --json-out to input video path: {out_p}",
+                file=sys.stderr,
+            )
+            return 2
+
     info = probe_video(args.video)
     signals = analyze_video(info, an_opts)
-    clips = slice_throws(signals, info.duration, sl_opts)
+    eff_dur = info.duration if info.duration > 0 else (signals.times[-1] if signals.times else 0.0)
+    clips = slice_throws(signals, eff_dur, sl_opts)
 
     print(
-        f"Video: {info.filename} | {info.duration:.2f}s | {info.fps:.2f}fps | "
+        f"Video: {info.filename} | {eff_dur:.2f}s | {info.fps:.2f}fps | "
         f"{info.display_width}x{info.display_height} ({info.codec})"
     )
     print(
@@ -253,7 +266,13 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         )
 
     if args.json_out:
-        out_p = Path(args.json_out)
+        out_p = Path(args.json_out).expanduser().resolve()
+        if _paths_collide(Path(info.path), out_p):
+            print(
+                f"Refusing to write --json-out to input video path: {out_p}",
+                file=sys.stderr,
+            )
+            return 2
         out_p.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "video": info.model_dump(),
@@ -268,7 +287,12 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
                 "processing_seconds": signals.processing_seconds,
             },
         }
-        out_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp_p = out_p.parent / f".{out_p.name}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp_p, out_p)
+        finally:
+            tmp_p.unlink(missing_ok=True)
         print(f"Saved report to {out_p}")
     return 0
 
@@ -277,7 +301,8 @@ def _cmd_trim(args: argparse.Namespace) -> int:
     an_opts, sl_opts = _build_options(args)
     info = probe_video(args.video)
     signals = analyze_video(info, an_opts)
-    clips = slice_throws(signals, info.duration, sl_opts)
+    eff_dur = info.duration if info.duration > 0 else (signals.times[-1] if signals.times else 0.0)
+    clips = slice_throws(signals, eff_dur, sl_opts)
 
     kept_count = sum(1 for c in clips if c.kept)
     print(f"Detected {len(clips)} throw(s) ({kept_count} kept) in {info.filename}")
@@ -287,14 +312,26 @@ def _cmd_trim(args: argparse.Namespace) -> int:
 
     exp_opts = _build_export_options(args, clips)
     try:
-        out_dir, enc, files = export_session_clips(info, exp_opts)
+        out_dir, enc, files, warnings = export_session_clips_detailed(info, exp_opts)
     except ValueError as exc:
         print(str(exc))
         return 1
     print(f"Exported {len(files)} file(s) to {out_dir} using {enc}:")
     for f in files:
         print(f"  [{f.kind:4s}] {f.filename} ({f.duration:.2f}s, {f.size_bytes / 1024:.0f} KB)")
+    for w in warnings:
+        print(f"  [warn] {w}", file=sys.stderr)
     return 0
+
+
+def _is_generated_trimmed_path(path: Path, root: Optional[Path] = None) -> bool:
+    if root is not None:
+        try:
+            rel_parts = path.resolve().relative_to(root.resolve()).parent.parts
+            return any(part.lower().endswith("_trimmed") for part in rel_parts)
+        except ValueError:
+            pass
+    return path.parent.name.lower().endswith("_trimmed")
 
 
 def _collect_batch_videos(inputs: Sequence[str], recursive: bool, exts: set[str]) -> list[Path]:
@@ -311,6 +348,8 @@ def _collect_batch_videos(inputs: Sequence[str], recursive: bool, exts: set[str]
             it = p.rglob("*") if recursive else p.glob("*")
             for child in sorted(it):
                 if child.is_file() and child.suffix.lower() in exts:
+                    if recursive and _is_generated_trimmed_path(child, root=p):
+                        continue
                     rp = child.resolve()
                     if rp not in seen:
                         seen.add(rp)
@@ -319,11 +358,24 @@ def _collect_batch_videos(inputs: Sequence[str], recursive: bool, exts: set[str]
             for m in sorted(glob.glob(item, recursive=recursive)):
                 mp = Path(m)
                 if mp.is_file() and mp.suffix.lower() in exts:
+                    if recursive and _is_generated_trimmed_path(mp):
+                        continue
                     rp = mp.resolve()
                     if rp not in seen:
                         seen.add(rp)
                         found.append(rp)
     return found
+
+
+def _reserve_unique_name(base: str, used_keys: set[str]) -> str:
+    clean = _sanitize_prefix(base)
+    cand = clean
+    n = 2
+    while (cand.lower() if os.name == "nt" else cand) in used_keys:
+        cand = f"{clean}_{n}"
+        n += 1
+    used_keys.add(cand.lower() if os.name == "nt" else cand)
+    return cand
 
 
 def _cmd_batch(args: argparse.Namespace) -> int:
@@ -339,37 +391,65 @@ def _cmd_batch(args: argparse.Namespace) -> int:
 
     an_opts, sl_opts = _build_options(args)
     succeeded = 0
+    failed = 0
     total_exported = 0
-    used_stems: dict[str, int] = {}
+    reserved_dirs: set[str] = set()
     for idx, vp in enumerate(videos, start=1):
         print(f"\n[{idx}/{len(videos)}] Processing {vp.name}...")
         try:
             info = probe_video(str(vp))
             signals = analyze_video(info, an_opts)
-            clips = slice_throws(signals, info.duration, sl_opts)
+            eff_dur = info.duration if info.duration > 0 else (signals.times[-1] if signals.times else 0.0)
+            clips = slice_throws(signals, eff_dur, sl_opts)
             kept = [c for c in clips if c.kept]
+            if args.clip_scope == "highlights_only":
+                kept = [c for c in kept if c.is_highlight]
             if not kept:
-                print(f"  Skipped export: 0 kept clips (detected {len(clips)} throws)")
+                print(f"  Skipped export: 0 matching clips (detected {len(clips)} throws)")
                 continue
 
-            stem_count = used_stems.get(vp.stem, 0)
-            used_stems[vp.stem] = stem_count + 1
-            unique_stem = vp.stem if stem_count == 0 else f"{vp.stem}_{stem_count + 1}"
+            if args.output_dir:
+                root_out = Path(args.output_dir).expanduser().resolve()
+                unique_sub = _reserve_unique_name(vp.stem, reserved_dirs)
+                sub_out = str(root_out / unique_sub)
+                file_prefix = args.prefix or unique_sub
+            else:
+                parent_base = str(vp.parent.resolve())
+                desired_dir_name = f"{_sanitize_prefix(args.prefix or vp.stem)}_trimmed"
+                unique_dir_name = desired_dir_name
+                n = 2
+                while (
+                    f"{parent_base}::{unique_dir_name}".lower()
+                    if os.name == "nt"
+                    else f"{parent_base}::{unique_dir_name}"
+                ) in reserved_dirs:
+                    unique_dir_name = f"{_sanitize_prefix(args.prefix or vp.stem)}_{n}_trimmed"
+                    n += 1
+                reserved_dirs.add(
+                    f"{parent_base}::{unique_dir_name}".lower()
+                    if os.name == "nt"
+                    else f"{parent_base}::{unique_dir_name}"
+                )
+                sub_out = str(vp.parent.resolve() / unique_dir_name)
+                file_prefix = args.prefix or vp.stem
 
-            sub_out = (
-                str(Path(args.output_dir).expanduser().resolve() / unique_stem)
-                if args.output_dir
-                else None
-            )
-            exp_opts = _build_export_options(args, clips, output_dir=sub_out, prefix=args.prefix or unique_stem)
-            out_dir, enc, files = export_session_clips(info, exp_opts)
+            exp_opts = _build_export_options(args, clips, output_dir=sub_out, prefix=file_prefix)
+            out_dir, enc, files, warnings = export_session_clips_detailed(info, exp_opts)
             print(f"  Exported {len(files)} file(s) -> {out_dir} ({enc})")
+            for w in warnings:
+                print(f"  [warn] {w}", file=sys.stderr)
             succeeded += 1
             total_exported += len(files)
         except Exception as exc:
+            failed += 1
             print(f"  Error processing {vp.name}: {exc}", file=sys.stderr)
 
-    print(f"\nBatch complete: {succeeded}/{len(videos)} video(s) exported, {total_exported} total file(s).")
+    print(
+        f"\nBatch complete: {succeeded}/{len(videos)} video(s) exported, "
+        f"{failed} failed, {total_exported} total file(s)."
+    )
+    if failed > 0:
+        return 2 if succeeded > 0 else 1
     return 0 if succeeded > 0 else 1
 
 

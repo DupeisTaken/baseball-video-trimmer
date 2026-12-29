@@ -56,6 +56,7 @@ class PoseFrame:
     max_y: float
     confidence: float
     interpolated: bool = False
+    track_id: int = 0
 
 
 @dataclass
@@ -70,8 +71,12 @@ class PersonTrack:
     total_whip: float = 0.0
 
 
+_GPU_DELEGATE_FAILED = False
+
+
 def create_pose_landmarker(num_poses: int = 3):
     """Instantiate MediaPipe PoseLandmarker (prefers `full`, falls back to `lite` and GPU->CPU)."""
+    global _GPU_DELEGATE_FAILED
     candidate_paths: list = []
     for variant in ("full", "lite"):
         p = get_pose_model_path(auto_download=(variant == "full"), variant=variant)
@@ -86,7 +91,8 @@ def create_pose_landmarker(num_poses: int = 3):
 
         delegates = []
         if hasattr(mp_python.BaseOptions, "Delegate"):
-            delegates.append(mp_python.BaseOptions.Delegate.GPU)
+            if not _GPU_DELEGATE_FAILED:
+                delegates.append(mp_python.BaseOptions.Delegate.GPU)
             delegates.append(mp_python.BaseOptions.Delegate.CPU)
         else:
             delegates.append(None)
@@ -108,6 +114,11 @@ def create_pose_landmarker(num_poses: int = 3):
                     landmarker = vision.PoseLandmarker.create_from_options(mp_opts)
                     return landmarker, mp_mod
                 except Exception:
+                    if (
+                        hasattr(mp_python.BaseOptions, "Delegate")
+                        and delegate == mp_python.BaseOptions.Delegate.GPU
+                    ):
+                        _GPU_DELEGATE_FAILED = True
                     continue
     except Exception:
         pass
@@ -267,6 +278,7 @@ def associate_frame_poses(
         best_tr.last_cy = pf.cy
         best_tr.last_torso = pf.torso_h
         best_tr.total_scale += pf.torso_h
+        pf.track_id = best_tr.track_id
         best_tr.frames[frame_idx] = pf
 
     return next_track_id
@@ -289,7 +301,9 @@ def interpolate_short_gaps(frames: dict[int, PoseFrame], max_gap: int = 3) -> di
         if 1 <= gap <= max_gap:
             f0 = frames[i0]
             f1 = frames[i1]
-            # Don't interpolate across big teleports or lens walk-bys
+            # Don't interpolate across big teleports, lens walk-bys, or distinct identities
+            if f0.track_id and f1.track_id and f0.track_id != f1.track_id:
+                continue
             if math.hypot(f1.cx - f0.cx, f1.cy - f0.cy) > 0.22:
                 continue
             for step in range(1, gap + 1):
@@ -325,6 +339,7 @@ def interpolate_short_gaps(frames: dict[int, PoseFrame], max_gap: int = 3) -> di
                     max_y=f0.max_y + (f1.max_y - f0.max_y) * a,
                     confidence=0.8 * min(f0.confidence, f1.confidence),
                     interpolated=True,
+                    track_id=f0.track_id,
                 )
     return out
 
@@ -384,21 +399,60 @@ def select_primary_track(
         )
 
     if options.tracking_mode == "full_frame":
-        merged_frames: dict[int, PoseFrame] = {}
+        # Pick the primary active thrower track first, then only stitch non-overlapping
+        # fragments that are spatially & scale-continuous across boundaries so bystanders
+        # are never silently injected into thrower gaps.
         ranked = sorted(
             tracks,
             key=lambda tr: tr.total_whip * 0.6 + tr.total_scale * 8.0 + len(tr.frames) * 0.4,
             reverse=True,
         )
-        for tr in reversed(ranked):
-            merged_frames.update(tr.frames)
+        primary = ranked[0]
+        merged_frames: dict[int, PoseFrame] = dict(primary.frames)
+        ref_torso = float(np.median([f.torso_h for f in primary.frames.values()]))
+        for tr in ranked[1:]:
+            tr_frames = list(tr.frames.values())
+            if not tr_frames:
+                continue
+            tr_torso = float(np.median([f.torso_h for f in tr_frames]))
+            if not (0.55 * ref_torso <= tr_torso <= 1.75 * ref_torso):
+                continue
+            merged_keys = sorted(merged_frames.keys())
+            tr_keys = sorted(tr.frames.keys())
+            # Require at least one non-overlapping boundary to be velocity-plausible
+            tr_start_f = tr.frames[tr_keys[0]]
+            tr_end_f = tr.frames[tr_keys[-1]]
+            max_gap_frames = max(6, int(options.analysis_fps * 2.0))
+            continuous = False
+            for mk in merged_keys:
+                g_start = abs(mk - tr_keys[0])
+                if g_start <= max_gap_frames:
+                    gap_s = g_start / max(options.analysis_fps, 1.0)
+                    max_jump = min(0.35, max(0.10, ref_torso * (0.65 + 1.2 * gap_s)))
+                    if math.hypot(merged_frames[mk].cx - tr_start_f.cx, merged_frames[mk].cy - tr_start_f.cy) <= max_jump:
+                        continuous = True
+                        break
+                g_end = abs(mk - tr_keys[-1])
+                if g_end <= max_gap_frames:
+                    gap_s = g_end / max(options.analysis_fps, 1.0)
+                    max_jump = min(0.35, max(0.10, ref_torso * (0.65 + 1.2 * gap_s)))
+                    if math.hypot(merged_frames[mk].cx - tr_end_f.cx, merged_frames[mk].cy - tr_end_f.cy) <= max_jump:
+                        continuous = True
+                        break
+            if not continuous:
+                continue
+            for idx, pf in tr.frames.items():
+                if idx not in merged_frames and (0.50 * ref_torso <= pf.torso_h <= 1.85 * ref_torso):
+                    merged_frames[idx] = pf
         return PersonTrack(
-            track_id=0,
-            last_frame=n_frames - 1,
-            last_cx=0.5,
-            last_cy=0.5,
-            last_torso=0.2,
+            track_id=primary.track_id,
+            last_frame=max(merged_frames.keys()),
+            last_cx=primary.last_cx,
+            last_cy=primary.last_cy,
+            last_torso=primary.last_torso,
             frames=interpolate_short_gaps(merged_frames, max_gap=3),
+            total_scale=primary.total_scale,
+            total_whip=primary.total_whip,
         )
 
     # Auto mode: pick primary thrower weighted by presence, reasonable scale, and whip activity
