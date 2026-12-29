@@ -33,7 +33,7 @@ Built for high-frame-rate phone and camera footage (`60fps`, `120fps`, `240fps` 
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\pip install -r requirements.txt
+.\.venv\Scripts\pip install -e ".[dev]"
 ```
 
 The first pose analysis automatically downloads and caches MediaPipe's `pose_landmarker_lite.task` model under `.throwtrim_cache/models/` (falling back gracefully to motion + audio if offline).
@@ -89,6 +89,15 @@ Run `python -m throwtrim <serve|analyze|trim|batch> --help` to see all available
 Generate the synthetic 60fps baseball throwing session and run the test suite:
 
 ```powershell
-.\.venv\Scripts\python scripts\generate_test_session.py
+.\.venv\Scripts\python -m scripts.generate_test_session
 .\.venv\Scripts\pytest -v
+```
+
+### Training & Feature Extraction
+
+Extract versioned `.npz` feature caches from a folder of labeled videos and run nested cross-validation training:
+
+```powershell
+.\.venv\Scripts\python -m scripts.extract_features --videos-dir "E:\dataset\videos" --out-dir "E:\dataset\features" --schema v2_isotropic
+.\.venv\Scripts\python -m scripts.train_throw_model --labels-dir "E:\dataset\labels" --features-dir "E:\dataset\features" --out-weights throwtrim/recognition/weights/throw_tcn_v2.npz
 ```

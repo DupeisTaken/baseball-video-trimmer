@@ -55,13 +55,19 @@ FEATURE_NAMES: tuple[str, ...] = (
 FEATURE_DIM = len(FEATURE_NAMES)
 
 
+FEATURE_SCHEMA_V1 = "v1"
+FEATURE_SCHEMA_V2_ISOTROPIC = "v2_isotropic"
+SUPPORTED_FEATURE_SCHEMAS = frozenset({FEATURE_SCHEMA_V1, FEATURE_SCHEMA_V2_ISOTROPIC})
+
+
 def _cos_elbow_angle(
     sh: tuple[float, float],
     el: tuple[float, float],
     wr: tuple[float, float],
+    x_scale: float = 1.0,
 ) -> float:
-    u_x, u_y = sh[0] - el[0], sh[1] - el[1]
-    v_x, v_y = wr[0] - el[0], wr[1] - el[1]
+    u_x, u_y = (sh[0] - el[0]) * x_scale, sh[1] - el[1]
+    v_x, v_y = (wr[0] - el[0]) * x_scale, wr[1] - el[1]
     nu = math.hypot(u_x, u_y)
     nv = math.hypot(v_x, v_y)
     if nu < 1e-5 or nv < 1e-5:
@@ -75,13 +81,24 @@ def extract_frame_features(
     motion_score: np.ndarray,
     motion_hi_frac: np.ndarray,
     audio: AudioSignals,
+    aspect_ratio: float = 1.0,
+    schema_version: str = FEATURE_SCHEMA_V1,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Extract (T, FEATURE_DIM) mirror-invariant kinematic/motion/audio features + heuristic pose score.
+
+    When `schema_version == "v2_isotropic"`, X coordinates are scaled by `aspect_ratio`
+    (`display_width / display_height`) before geometric distances, angles, and velocities so
+    landscape and portrait footage share isotropic physical units.
 
     Returns:
         features: float32 array of shape (T, FEATURE_DIM)
         pose_norm: float32 array of shape (T,) calibrated heuristic pose whip score in [0, 1]
     """
+    if schema_version not in SUPPORTED_FEATURE_SCHEMAS:
+        raise ValueError(
+            f"Unsupported feature schema '{schema_version}'. Supported: {sorted(SUPPORTED_FEATURE_SCHEMAS)}"
+        )
+    x_scale = float(aspect_ratio) if (schema_version == FEATURE_SCHEMA_V2_ISOTROPIC and aspect_ratio > 0.1) else 1.0
     n = times.size
     feats = np.zeros((n, FEATURE_DIM), dtype=np.float32)
     pose_raw = np.zeros(n, dtype=np.float32)
@@ -142,35 +159,46 @@ def extract_frame_features(
         feats[i, 22] = float(np.clip(max(lw_elev, rw_elev), -1.5, 1.5) / 1.5)  # max_wr_elev
         feats[i, 24] = float(
             np.clip(
-                math.hypot(pf.l_wr[0] - pf.r_wr[0], pf.l_wr[1] - pf.r_wr[1]) / scale,
+                math.hypot((pf.l_wr[0] - pf.r_wr[0]) * x_scale, pf.l_wr[1] - pf.r_wr[1]) / scale,
                 0.0,
                 3.0,
             )
             / 3.0
         )  # wr_separation
-        feats[i, 27] = float(np.clip(pf.shoulder_w / ref_torso, 0.0, 1.5) / 1.5)  # shoulder_span_rel
+        sh_w_iso = math.hypot((pf.l_sh[0] - pf.r_sh[0]) * x_scale, pf.l_sh[1] - pf.r_sh[1])
+        feats[i, 27] = float(np.clip(sh_w_iso / ref_torso, 0.0, 1.5) / 1.5)  # shoulder_span_rel
 
         # Lower body features (gated by lower_body_vis)
         if pf.lower_body_vis >= 0.30:
-            an_spread = abs(pf.l_an[0] - pf.r_an[0]) / scale
+            an_spread = abs(pf.l_an[0] - pf.r_an[0]) * x_scale / scale
             feats[i, 30] = float(np.clip(an_spread, 0.0, 3.0) / 3.0)
         feats[i, 32] = float(np.clip((pf.mid_hp_y - med_hp_y) / ref_torso, -1.0, 1.0))  # hip_drop
 
-        sh_span = pf.r_sh[0] - pf.l_sh[0]
-        hp_span = pf.r_hp[0] - pf.l_hp[0]
+        sh_span = (pf.r_sh[0] - pf.l_sh[0]) * x_scale
+        hp_span = (pf.r_hp[0] - pf.l_hp[0]) * x_scale
+
+        same_identity = (
+            prev_pf is not None
+            and (
+                pf.track_id == 0
+                or prev_pf.track_id == 0
+                or pf.track_id == prev_pf.track_id
+            )
+        )
 
         if (
             not is_lens_walkby
+            and same_identity
             and prev_pf is not None
             and prev_idx is not None
             and (i - prev_idx) <= 3
             and prev_pf.torso_h <= ref_torso * 1.75
         ):
             dt = max(dt_med * 0.25, float(times[i] - times[prev_idx]), 1e-3)
-            dcx = pf.cx - prev_pf.cx
+            dcx = (pf.cx - prev_pf.cx) * x_scale
             dcy = pf.cy - prev_pf.cy
 
-            if math.hypot(dcx, dcy) <= 0.18:
+            if math.hypot(dcx, dcy) <= 0.18 * max(1.0, x_scale):
                 vx_t = dcx / (scale * dt)
                 vy_t = dcy / (scale * dt)
                 vx_torso_raw[i] = float(np.clip(vx_t, -5.0, 5.0))
@@ -181,9 +209,9 @@ def extract_frame_features(
                 feats[i, 8] = float(np.clip(math.hypot(vx_t, vy_t), 0.0, 4.0) / 4.0)  # torso_speed
 
                 # Torso-relative wrist & elbow velocities
-                l_wr_vx = ((pf.l_wr[0] - prev_pf.l_wr[0]) - dcx) / (scale * dt)
+                l_wr_vx = ((pf.l_wr[0] - prev_pf.l_wr[0]) * x_scale - dcx) / (scale * dt)
                 l_wr_vy = ((pf.l_wr[1] - prev_pf.l_wr[1]) - dcy) / (scale * dt)
-                r_wr_vx = ((pf.r_wr[0] - prev_pf.r_wr[0]) - dcx) / (scale * dt)
+                r_wr_vx = ((pf.r_wr[0] - prev_pf.r_wr[0]) * x_scale - dcx) / (scale * dt)
                 r_wr_vy = ((pf.r_wr[1] - prev_pf.r_wr[1]) - dcy) / (scale * dt)
 
                 v_lw = min(20.0, math.hypot(l_wr_vx, l_wr_vy))
@@ -191,7 +219,7 @@ def extract_frame_features(
                 v_le = min(
                     14.0,
                     math.hypot(
-                        (pf.l_el[0] - prev_pf.l_el[0]) - dcx,
+                        (pf.l_el[0] - prev_pf.l_el[0]) * x_scale - dcx,
                         (pf.l_el[1] - prev_pf.l_el[1]) - dcy,
                     )
                     / (scale * dt),
@@ -199,7 +227,7 @@ def extract_frame_features(
                 v_re = min(
                     14.0,
                     math.hypot(
-                        (pf.r_el[0] - prev_pf.r_el[0]) - dcx,
+                        (pf.r_el[0] - prev_pf.r_el[0]) * x_scale - dcx,
                         (pf.r_el[1] - prev_pf.r_el[1]) - dcy,
                     )
                     / (scale * dt),
@@ -211,16 +239,16 @@ def extract_frame_features(
                     dom_el_v = v_re
                     dom_vx, dom_vy = r_wr_vx, r_wr_vy
                     dom_elev, ndom_elev = rw_elev, lw_elev
-                    dom_reach = math.hypot(pf.r_wr[0] - pf.r_sh[0], pf.r_wr[1] - pf.r_sh[1]) / scale
-                    dom_el_ang = _cos_elbow_angle(pf.r_sh, pf.r_el, pf.r_wr)
+                    dom_reach = math.hypot((pf.r_wr[0] - pf.r_sh[0]) * x_scale, pf.r_wr[1] - pf.r_sh[1]) / scale
+                    dom_el_ang = _cos_elbow_angle(pf.r_sh, pf.r_el, pf.r_wr, x_scale=x_scale)
                     dom_wr_pt = pf.r_wr
                 else:
                     dom_v, ndom_v = v_lw, v_rw
                     dom_el_v = v_le
                     dom_vx, dom_vy = l_wr_vx, l_wr_vy
                     dom_elev, ndom_elev = lw_elev, rw_elev
-                    dom_reach = math.hypot(pf.l_wr[0] - pf.l_sh[0], pf.l_wr[1] - pf.l_sh[1]) / scale
-                    dom_el_ang = _cos_elbow_angle(pf.l_sh, pf.l_el, pf.l_wr)
+                    dom_reach = math.hypot((pf.l_wr[0] - pf.l_sh[0]) * x_scale, pf.l_wr[1] - pf.l_sh[1]) / scale
+                    dom_el_ang = _cos_elbow_angle(pf.l_sh, pf.l_el, pf.l_wr, x_scale=x_scale)
                     dom_wr_pt = pf.l_wr
 
                 dom_wr_v_arr[i] = dom_v
@@ -263,11 +291,11 @@ def extract_frame_features(
 
                 if pf.lower_body_vis >= 0.30 and prev_pf.lower_body_vis >= 0.30:
                     v_la = math.hypot(
-                        (pf.l_an[0] - prev_pf.l_an[0]) - dcx,
+                        (pf.l_an[0] - prev_pf.l_an[0]) * x_scale - dcx,
                         (pf.l_an[1] - prev_pf.l_an[1]) - dcy,
                     ) / (scale * dt)
                     v_ra = math.hypot(
-                        (pf.r_an[0] - prev_pf.r_an[0]) - dcx,
+                        (pf.r_an[0] - prev_pf.r_an[0]) * x_scale - dcx,
                         (pf.r_an[1] - prev_pf.r_an[1]) - dcy,
                     ) / (scale * dt)
                     feats[i, 31] = float(np.clip(max(v_la, v_ra) / 8.0, 0.0, 1.5))
@@ -357,15 +385,16 @@ def extract_frame_features(
         cx_filled = np.interp(idx_all, idx_all[valid_cx], cx_arr[valid_cx]).astype(np.float32)
         feats[:, 9] = np.where(
             valid_cx,
-            np.clip(((cx_filled - med_cx) * throw_dir_sign) / (ref_torso * 4.0), -1.2, 1.2),
+            np.clip(((cx_filled - med_cx) * x_scale * throw_dir_sign) / (ref_torso * 4.0), -1.2, 1.2),
             0.0,
         )
         win_1s = max(2, int(round(1.0 / dt_med)))
         dx_prev = np.zeros(n, dtype=np.float32)
         dx_next = np.zeros(n, dtype=np.float32)
         if win_1s < n:
-            dx_prev[win_1s:] = (cx_filled[win_1s:] - cx_filled[:-win_1s]) * throw_dir_sign / (ref_torso * 3.0)
-            dx_next[:-win_1s] = (cx_filled[win_1s:] - cx_filled[:-win_1s]) * throw_dir_sign / (ref_torso * 3.0)
+            dx_scaled = (cx_filled[win_1s:] - cx_filled[:-win_1s]) * x_scale * throw_dir_sign / (ref_torso * 3.0)
+            dx_prev[win_1s:] = dx_scaled
+            dx_next[:-win_1s] = dx_scaled
         feats[:, 10] = np.where(valid_cx, np.clip(dx_prev, -1.2, 1.2), 0.0)
         feats[:, 11] = np.where(valid_cx, np.clip(dx_next, -1.2, 1.2), 0.0)
 

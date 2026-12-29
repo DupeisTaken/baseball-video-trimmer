@@ -89,13 +89,21 @@
               <button type="button" class="btn btn-subtle" id="addManualClipBtn" title="Add manual throw clip at playhead">+ Clip</button>
             </div>
           </div>
+
+          <div class="media-alert hidden" id="mediaAlert" role="alert">
+            <span id="mediaAlertText"></span>
+            <button type="button" class="link-btn" id="retryMediaBtn">Retry</button>
+          </div>
         </div>
       </div>
 
       <div class="progress-banner hidden" id="analysisProgress">
         <div class="progress-copy">
           <span id="analysisProgressText">Analyzing video...</span>
-          <span class="tabular" id="analysisProgressPct">0%</span>
+          <div class="progress-meta-group">
+            <span class="tabular" id="analysisProgressPct">0%</span>
+            <button type="button" class="link-btn hidden" id="cancelAnalysisBtn">Cancel</button>
+          </div>
         </div>
         <div class="progress-track">
           <div class="progress-fill" id="analysisProgressFill"></div>
@@ -105,11 +113,22 @@
       <section class="timeline-section" aria-label="Throw timeline">
         <div class="timeline-head">
           <span class="section-meta" id="timelineStats">Open a video and click Find throws</span>
-          <span class="section-meta" id="sliceSpeedMeta"></span>
+          <div class="timeline-head-right">
+            <span class="section-meta" id="sliceSpeedMeta"></span>
+            <div class="timeline-zoom-bar" aria-label="Timeline zoom">
+              <button type="button" class="icon-btn compact-btn" id="zoomOutBtn" title="Zoom out timeline" aria-label="Zoom out">-</button>
+              <span class="section-meta tabular" id="zoomReadout">1.0x</span>
+              <button type="button" class="icon-btn compact-btn" id="zoomInBtn" title="Zoom in timeline (mouse wheel)" aria-label="Zoom in">+</button>
+              <button type="button" class="link-btn hidden" id="zoomResetBtn" title="Reset timeline zoom">Fit</button>
+            </div>
+          </div>
         </div>
         <div class="timeline-canvas-wrap" id="timelineWrap">
           <canvas id="timelineCanvas" height="118"></canvas>
           <div class="timeline-tooltip hidden" id="timelineTooltip"></div>
+        </div>
+        <div class="timeline-pan-wrap hidden" id="timelinePanWrap">
+          <input type="range" id="timelinePanSlider" min="0" max="1000" step="1" value="0" aria-label="Pan zoomed timeline" />
         </div>
       </section>
 
@@ -117,10 +136,29 @@
         <div class="clips-head">
           <h2>Throws <span class="count-muted" id="clipCountSummary">0</span></h2>
           <div class="bulk-links">
+            <button type="button" class="link-btn hidden" id="undoClipsBtn" title="Undo last clip edit (Ctrl+Z)">Undo</button>
             <button type="button" class="link-btn" id="keepAllBtn">Keep all</button>
             <button type="button" class="link-btn" id="skipAllBtn">Skip all</button>
           </div>
         </div>
+
+        <div class="active-clip-bar hidden" id="activeClipBar" aria-label="Selected throw trim controls">
+          <span class="section-meta" id="activeClipLabel">Throw #1</span>
+          <div class="active-clip-inputs">
+            <label class="inline-time-field" for="clipStartInput">
+              <span>In</span>
+              <input type="number" id="clipStartInput" class="num-input tabular" min="0" step="0.05" />
+            </label>
+            <label class="inline-time-field" for="clipEndInput">
+              <span>Out</span>
+              <input type="number" id="clipEndInput" class="num-input tabular" min="0" step="0.05" />
+            </label>
+            <button type="button" class="btn btn-subtle" id="setInNowBtn" title="Set start to playhead (I)">Set In</button>
+            <button type="button" class="btn btn-subtle" id="setOutNowBtn" title="Set end to playhead (O)">Set Out</button>
+            <button type="button" class="link-btn hidden" id="resetTrimBtn" title="Restore auto-detected bounds">Reset</button>
+          </div>
+        </div>
+
         <div class="clip-list" id="clipList">
           <div class="clip-empty">Detected throws appear here. Click any row to preview, or drag clip edges on the timeline to trim.</div>
         </div>
@@ -360,7 +398,10 @@
         <div class="progress-banner hidden" id="exportProgress">
           <div class="progress-copy">
             <span id="exportProgressText">Exporting...</span>
-            <span class="tabular" id="exportProgressPct">0%</span>
+            <div class="progress-meta-group">
+              <span class="tabular" id="exportProgressPct">0%</span>
+              <button type="button" class="link-btn hidden" id="cancelExportBtn">Cancel</button>
+            </div>
           </div>
           <div class="progress-track">
             <div class="progress-fill export-fill" id="exportProgressFill"></div>
@@ -372,6 +413,7 @@
             <strong id="exportSummaryTitle">Export complete</strong>
             <span class="section-meta" id="exportOutputDirText"></span>
           </div>
+          <ul class="export-warnings hidden" id="exportWarningsList"></ul>
           <ul class="export-file-list" id="exportFileList"></ul>
         </div>
       </section>

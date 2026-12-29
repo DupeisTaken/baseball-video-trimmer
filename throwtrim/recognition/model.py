@@ -8,7 +8,7 @@ from typing import Optional
 
 import numpy as np
 
-from .features import FEATURE_DIM
+from .features import FEATURE_DIM, SUPPORTED_FEATURE_SCHEMAS
 
 DEFAULT_WEIGHTS_PATH = Path(__file__).resolve().parent / "weights" / "throw_tcn_v1.npz"
 
@@ -94,6 +94,8 @@ class TCNConfig:
     kernel_size: int = 5
     dilations: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
     version: str = "tcn_v1"
+    training_fps: float = 15.0
+    feature_schema_version: str = "v1"
 
 
 class ThrowTCN:
@@ -259,11 +261,50 @@ class ThrowTCN:
 
         return grads
 
-    def predict(self, features: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Return (release_prob, activity_prob) float32 arrays of shape (T,)."""
-        if features.shape[0] == 0:
+    def predict(
+        self,
+        features: np.ndarray,
+        times: Optional[np.ndarray] = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return (release_prob, activity_prob) float32 arrays of shape (T,).
+
+        When `times` is provided and the source cadence differs materially from
+        `self.config.training_fps`, resamples features onto the model's native cadence
+        before dilated convolutions and maps probabilities back to `times`.
+        """
+        n = features.shape[0]
+        if n == 0:
             empty = np.zeros(0, dtype=np.float32)
             return empty, empty
+
+        if times is not None and times.size == n and n >= 4:
+            dt_src = float(np.median(np.diff(times)))
+            target_fps = float(self.config.training_fps or 15.0)
+            if dt_src > 1e-4 and target_fps > 0.0:
+                src_fps = 1.0 / dt_src
+                if abs(src_fps - target_fps) / target_fps > 0.04:
+                    t0 = float(times[0])
+                    t1 = float(times[-1])
+                    n_target = max(4, int(round((t1 - t0) * target_fps)) + 1)
+                    target_times = np.linspace(t0, t1, n_target, dtype=np.float64)
+                    # Interpolate continuous features; nearest-neighbor for binary flags (0, 26)
+                    resampled = np.empty((n_target, features.shape[1]), dtype=np.float32)
+                    nearest_idx = np.clip(
+                        np.round(np.interp(target_times, times, np.arange(n))).astype(np.int32),
+                        0,
+                        n - 1,
+                    )
+                    for col in range(features.shape[1]):
+                        if col in (0, 26):
+                            resampled[:, col] = features[nearest_idx, col]
+                        else:
+                            resampled[:, col] = np.interp(target_times, times, features[:, col])
+                    logits = self.forward_logits(resampled, dropout_p=0.0, return_cache=False)
+                    probs_rs = _sigmoid(logits).astype(np.float32)
+                    rel_out = np.interp(times, target_times, probs_rs[:, 0]).astype(np.float32)
+                    act_out = np.interp(times, target_times, probs_rs[:, 1]).astype(np.float32)
+                    return rel_out, act_out
+
         logits = self.forward_logits(features, dropout_p=0.0, return_cache=False)
         probs = _sigmoid(logits).astype(np.float32)
         return probs[:, 0], probs[:, 1]
@@ -276,6 +317,8 @@ class ThrowTCN:
             "meta_kernel_size": np.array([self.config.kernel_size], dtype=np.int32),
             "meta_dilations": np.array(self.config.dilations, dtype=np.int32),
             "meta_version": np.array([self.config.version]),
+            "meta_training_fps": np.array([self.config.training_fps], dtype=np.float32),
+            "meta_feature_schema_version": np.array([self.config.feature_schema_version]),
             "feat_mean": self.feat_mean.astype(np.float32),
             "feat_std": self.feat_std.astype(np.float32),
         }
@@ -286,12 +329,24 @@ class ThrowTCN:
     @classmethod
     def load_npz(cls, path: Path) -> "ThrowTCN":
         with np.load(str(path), allow_pickle=False) as data:
+            training_fps = (
+                float(data["meta_training_fps"][0])
+                if "meta_training_fps" in data
+                else 15.0
+            )
+            schema_ver = (
+                str(data["meta_feature_schema_version"][0])
+                if "meta_feature_schema_version" in data
+                else "v1"
+            )
             cfg = TCNConfig(
                 in_dim=int(data["meta_in_dim"][0]),
                 channels=int(data["meta_channels"][0]),
                 kernel_size=int(data["meta_kernel_size"][0]),
                 dilations=tuple(int(d) for d in data["meta_dilations"]),
                 version=str(data["meta_version"][0]),
+                training_fps=training_fps,
+                feature_schema_version=schema_ver,
             )
             model = cls(config=cfg)
             model.feat_mean = data["feat_mean"].astype(np.float32)
@@ -307,12 +362,15 @@ def _load_cached_model(resolved_path: str, mtime_ns: int) -> ThrowTCN:
     return ThrowTCN.load_npz(Path(resolved_path))
 
 
-def load_default_model(weights_path: Optional[str] = None) -> Optional[ThrowTCN]:
+def load_default_model(
+    weights_path: Optional[str] = None,
+    expected_schema_version: Optional[str] = None,
+) -> Optional[ThrowTCN]:
     """Load the trained ThrowTCN weights if available on disk.
 
     Resolves THROWTRIM_MODEL_PATH outside the cache and keys on (path, mtime_ns)
     so environment overrides and retrained weights take effect immediately without
-    caching missing-file `None` results.
+    caching missing-file `None` results. Validates feature dimension and schema version.
     """
     env_path = os.environ.get("THROWTRIM_MODEL_PATH", "").strip()
     path = Path(weights_path or env_path or DEFAULT_WEIGHTS_PATH)
@@ -325,6 +383,10 @@ def load_default_model(weights_path: Optional[str] = None) -> Optional[ThrowTCN]
     try:
         model = _load_cached_model(str(path.resolve()), st.st_mtime_ns)
         if model.config.in_dim != FEATURE_DIM:
+            return None
+        if model.config.feature_schema_version not in SUPPORTED_FEATURE_SCHEMAS:
+            return None
+        if expected_schema_version and model.config.feature_schema_version != expected_schema_version:
             return None
         return model
     except Exception:

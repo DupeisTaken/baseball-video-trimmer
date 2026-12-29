@@ -13,17 +13,18 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .detector import analyze_video
-from .exporter import export_session_clips
+from .exporter import export_session_clips_detailed
 from .media import (
+    PROXY_DIR,
     UPLOAD_DIR,
     check_drawtext_available,
     check_nvenc_available,
@@ -31,11 +32,11 @@ from .media import (
     ensure_preview_proxy,
     get_pose_model_path,
     probe_video,
+    prune_cache_dir,
 )
 from .models import (
     AnalysisResult,
     AnalyzeJobStatus,
-    AnalyzeOptions,
     AnalyzeRequest,
     ExportJobStatus,
     ExportOptions,
@@ -48,9 +49,27 @@ from .models import (
 from .slicer import slice_throws
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm", ".mts", ".m2ts"}
-WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+def _resolve_web_dir() -> Path:
+    pkg_web = Path(__file__).resolve().parent / "web"
+    if pkg_web.exists():
+        return pkg_web
+    legacy_web = Path(__file__).resolve().parent.parent / "web"
+    return legacy_web
+
+
+WEB_DIR = _resolve_web_dir()
 MAX_UPLOAD_BYTES = int(os.environ.get("THROWTRIM_MAX_UPLOAD_BYTES", str(4 * 1024 * 1024 * 1024)))
+MAX_UPLOAD_CACHE_BYTES = int(
+    os.environ.get("THROWTRIM_MAX_UPLOAD_CACHE_BYTES", str(8 * 1024 * 1024 * 1024))
+)
+MAX_PROXY_CACHE_BYTES = int(
+    os.environ.get("THROWTRIM_MAX_PROXY_CACHE_BYTES", str(4 * 1024 * 1024 * 1024))
+)
 MAX_STORED_JOBS = 50
+MAX_STORED_SESSIONS = 24
+TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 
 
 @dataclass
@@ -60,39 +79,105 @@ class _SessionState:
     preview_path: Path
     signals: Optional[TimelineSignals] = None
     analysis: Optional[AnalysisResult] = None
+    analysis_revision: int = 0
+    signals_revision: int = 0
+    slice_revision: int = 0
 
 
 class _Store:
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.sessions: dict[str, _SessionState] = {}
+        self.sessions: OrderedDict[str, _SessionState] = OrderedDict()
         self.open_jobs: OrderedDict[str, OpenJobStatus] = OrderedDict()
         self.analyze_jobs: OrderedDict[str, AnalyzeJobStatus] = OrderedDict()
         self.export_jobs: OrderedDict[str, ExportJobStatus] = OrderedDict()
+        self.cancel_events: dict[str, threading.Event] = {}
+        self.active_analyze_by_session: dict[str, str] = {}
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="throwtrim")
+        self.compute_sem = threading.Semaphore(2)
+
+    def _active_session_ids(self) -> set[str]:
+        active: set[str] = set()
+        for j in self.open_jobs.values():
+            if j.status not in TERMINAL_STATUSES and j.session_id:
+                active.add(j.session_id)
+        for j in self.analyze_jobs.values():
+            if j.status not in TERMINAL_STATUSES:
+                active.add(j.session_id)
+        for j in self.export_jobs.values():
+            if j.status not in TERMINAL_STATUSES:
+                active.add(j.session_id)
+        return active
+
+    def protected_cache_paths(self) -> set[Path]:
+        paths: set[Path] = set()
+        for s in self.sessions.values():
+            paths.add(Path(s.video.path))
+            paths.add(s.preview_path)
+        return paths
+
+    def put_session(self, state: _SessionState) -> None:
+        self.sessions[state.session_id] = state
+        self.sessions.move_to_end(state.session_id)
+        active = self._active_session_ids()
+        if len(self.sessions) > MAX_STORED_SESSIONS:
+            for sid in list(self.sessions.keys()):
+                if len(self.sessions) <= MAX_STORED_SESSIONS:
+                    break
+                if sid == state.session_id or sid in active:
+                    continue
+                self.sessions.pop(sid, None)
+
+    def _evict_terminal(self, jobs: OrderedDict) -> None:
+        if len(jobs) <= MAX_STORED_JOBS:
+            return
+        for jid in list(jobs.keys()):
+            if len(jobs) <= MAX_STORED_JOBS:
+                break
+            if jobs[jid].status in TERMINAL_STATUSES:
+                jobs.pop(jid, None)
+                self.cancel_events.pop(jid, None)
+
+    def register_cancel_event(self, job_id: str) -> threading.Event:
+        ev = threading.Event()
+        self.cancel_events[job_id] = ev
+        return ev
+
+    def cancel_job(self, job_id: str) -> bool:
+        ev = self.cancel_events.get(job_id)
+        if ev is not None:
+            ev.set()
+        for bucket in (self.open_jobs, self.analyze_jobs, self.export_jobs):
+            job = bucket.get(job_id)
+            if job is not None:
+                if job.status not in TERMINAL_STATUSES:
+                    job.status = "cancelled"
+                    job.message = "Cancelled"
+                return True
+        return ev is not None
 
     def put_open_job(self, job: OpenJobStatus) -> None:
         self.open_jobs[job.job_id] = job
-        while len(self.open_jobs) > MAX_STORED_JOBS:
-            self.open_jobs.popitem(last=False)
+        self._evict_terminal(self.open_jobs)
 
     def put_analyze_job(self, job: AnalyzeJobStatus) -> None:
         self.analyze_jobs[job.job_id] = job
-        while len(self.analyze_jobs) > MAX_STORED_JOBS:
-            self.analyze_jobs.popitem(last=False)
+        self._evict_terminal(self.analyze_jobs)
 
     def put_export_job(self, job: ExportJobStatus) -> None:
         self.export_jobs[job.job_id] = job
-        while len(self.export_jobs) > MAX_STORED_JOBS:
-            self.export_jobs.popitem(last=False)
+        self._evict_terminal(self.export_jobs)
 
     def shutdown(self) -> None:
+        with self.lock:
+            for ev in self.cancel_events.values():
+                ev.set()
         self.executor.shutdown(wait=False, cancel_futures=True)
 
 
 def _sanitize_filename(name: str) -> str:
     base = Path(name).name
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("_")
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", base).strip(" _")
     return cleaned or "video.mp4"
 
 
@@ -107,7 +192,6 @@ def _parse_range_header(range_header: str, file_size: int) -> tuple[int, int]:
         raise HTTPException(status_code=416, detail="Empty Range header", headers=err_headers)
 
     if not start_s:
-        # Suffix byte range: bytes=-N
         suffix = int(end_s)
         if suffix <= 0:
             raise HTTPException(status_code=416, detail="Invalid suffix range", headers=err_headers)
@@ -139,6 +223,20 @@ def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 512 * 1
             yield chunk
 
 
+def _iter_opened_file(handle, chunk_size: int = 512 * 1024) -> Iterator[bytes]:
+    try:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        try:
+            handle.close()
+        except Exception:
+            pass
+
+
 def _clean_user_path(raw: str) -> str:
     """Clean matching outer quotes, whitespace, invisible Windows Unicode marks, and file:// URIs."""
     s = (raw or "").strip()
@@ -149,15 +247,12 @@ def _clean_user_path(raw: str) -> str:
         rest = unquote(s[7:])
         if os.name == "nt":
             if rest.startswith("/") and len(rest) > 2 and rest[2] == ":":
-                # file:///E:/path -> E:\path
                 s = rest[1:].replace("/", "\\")
             elif len(rest) > 1 and rest[1] == ":":
-                # file://E:/path -> E:\path
                 s = rest.replace("/", "\\")
             elif rest.lower().startswith("localhost/"):
                 s = rest[10:].replace("/", "\\")
             else:
-                # file://NAS/share/file -> \\NAS\share\file
                 s = "\\\\" + rest.lstrip("/").replace("/", "\\")
         else:
             s = "/" + rest.lstrip("/")
@@ -169,6 +264,7 @@ def _register_video(
     path_str: str,
     generate_proxy: bool = True,
     progress_cb=None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> _SessionState:
     ensure_cache_dirs()
     cleaned = _clean_user_path(path_str)
@@ -191,24 +287,34 @@ def _register_video(
 
     preview_path = Path(info.path)
     if generate_proxy:
-        proxy = ensure_preview_proxy(info, progress_cb=progress_cb)
+        proxy = ensure_preview_proxy(info, progress_cb=progress_cb, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Cancelled")
         if proxy != preview_path:
             preview_path = proxy
             info.proxy_generated = True
+    elif cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError("Cancelled")
 
     with store.lock:
         existing = store.sessions.get(info.session_id)
         if existing is not None and existing.video.path == info.path:
             existing.video = info
             existing.preview_path = preview_path
-            return existing
-        state = _SessionState(
-            session_id=info.session_id,
-            video=info,
-            preview_path=preview_path,
-        )
-        store.sessions[info.session_id] = state
-        return state
+            store.sessions.move_to_end(info.session_id)
+            state = existing
+        else:
+            state = _SessionState(
+                session_id=info.session_id,
+                video=info,
+                preview_path=preview_path,
+            )
+            store.put_session(state)
+        protected = store.protected_cache_paths()
+
+    prune_cache_dir(PROXY_DIR, MAX_PROXY_CACHE_BYTES, protect_paths=protected)
+    prune_cache_dir(UPLOAD_DIR, MAX_UPLOAD_CACHE_BYTES, protect_paths=protected)
+    return state
 
 
 def create_app() -> FastAPI:
@@ -227,9 +333,23 @@ def create_app() -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
-        allow_methods=["GET", "POST", "HEAD", "OPTIONS"],
+        allow_methods=["GET", "POST", "DELETE", "HEAD", "OPTIONS"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def enforce_upload_content_length(request: Request, call_next):
+        """Reject oversized uploads before Starlette parses and spools multipart form bodies."""
+        if request.method == "POST" and request.url.path == "/api/sessions/upload":
+            cl_header = request.headers.get("content-length")
+            if cl_header and cl_header.isdigit() and int(cl_header) > MAX_UPLOAD_BYTES + 1024 * 1024:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "detail": "Upload exceeds maximum size limit. Use Open local path for very large files."
+                    },
+                )
+        return await call_next(request)
 
     @app.get("/api/system")
     def get_system() -> dict:
@@ -315,6 +435,25 @@ def create_app() -> FastAPI:
                 for s in store.sessions.values()
             ]
 
+    @app.delete("/api/sessions/{session_id}")
+    def delete_session(session_id: str) -> dict:
+        with store.lock:
+            active_jid = store.active_analyze_by_session.pop(session_id, None)
+            if active_jid:
+                store.cancel_job(active_jid)
+            removed = store.sessions.pop(session_id, None)
+        if removed is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {"deleted": True, "session_id": session_id}
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str) -> dict:
+        with store.lock:
+            found = store.cancel_job(job_id)
+        if not found:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {"cancelled": True, "job_id": job_id}
+
     @app.post("/api/sessions/open-path")
     def open_local_path(req: OpenPathRequest) -> dict:
         state = _register_video(store, req.path, generate_proxy=req.generate_proxy)
@@ -347,6 +486,7 @@ def create_app() -> FastAPI:
             message=f"Opening {cand.name}...",
         )
         with store.lock:
+            cancel_ev = store.register_cancel_event(job_id)
             store.put_open_job(job)
             job_snap = job.model_copy(deep=True)
 
@@ -354,22 +494,25 @@ def create_app() -> FastAPI:
             def _progress(pct: float, msg: str) -> None:
                 with store.lock:
                     j = store.open_jobs.get(job_id)
-                    if j:
+                    if j and j.status not in TERMINAL_STATUSES:
                         j.status = "running"
                         j.progress = round(float(pct), 4)
                         j.message = msg
 
             try:
+                if cancel_ev.is_set():
+                    return
                 _progress(0.03, f"Probing {cand.name}...")
                 state = _register_video(
                     store,
                     cleaned,
                     generate_proxy=req.generate_proxy,
                     progress_cb=_progress,
+                    cancel_event=cancel_ev,
                 )
                 with store.lock:
                     j = store.open_jobs.get(job_id)
-                    if j:
+                    if j and not cancel_ev.is_set():
                         j.status = "completed"
                         j.progress = 1.0
                         j.message = f"Loaded {state.video.filename}"
@@ -379,14 +522,14 @@ def create_app() -> FastAPI:
             except HTTPException as exc:
                 with store.lock:
                     j = store.open_jobs.get(job_id)
-                    if j:
+                    if j and not cancel_ev.is_set():
                         j.status = "failed"
                         j.error = str(exc.detail)
                         j.message = str(exc.detail)
             except Exception as exc:
                 with store.lock:
                     j = store.open_jobs.get(job_id)
-                    if j:
+                    if j and not cancel_ev.is_set():
                         j.status = "failed"
                         j.error = str(exc)
                         j.message = f"Failed to open video: {exc}"
@@ -404,10 +547,19 @@ def create_app() -> FastAPI:
 
     @app.post("/api/sessions/upload")
     async def upload_video(
+        request: Request,
         file: UploadFile = File(...),
         generate_proxy: bool = Query(default=True),
         async_proxy: bool = Query(default=False),
     ) -> dict:
+        cl_header = request.headers.get("content-length")
+        if cl_header and cl_header.isdigit() and int(cl_header) > MAX_UPLOAD_BYTES + 1024 * 1024:
+            await file.close()
+            raise HTTPException(
+                status_code=413,
+                detail="Upload exceeds maximum size limit. Use Open local path for very large files.",
+            )
+
         ensure_cache_dirs()
         safe_name = _sanitize_filename(file.filename or "upload.mp4")
         dest = UPLOAD_DIR / f"{uuid.uuid4().hex[:10]}_{safe_name}"
@@ -436,27 +588,32 @@ def create_app() -> FastAPI:
                     message=f"Preparing {safe_name}...",
                 )
                 with store.lock:
+                    cancel_ev = store.register_cancel_event(job_id)
                     store.put_open_job(job)
 
                 def _worker() -> None:
                     def _progress(pct: float, msg: str) -> None:
                         with store.lock:
                             j = store.open_jobs.get(job_id)
-                            if j:
+                            if j and j.status not in TERMINAL_STATUSES:
                                 j.status = "running"
                                 j.progress = round(float(pct), 4)
                                 j.message = msg
 
                     try:
+                        if cancel_ev.is_set():
+                            dest.unlink(missing_ok=True)
+                            return
                         state = _register_video(
                             store,
                             str(dest),
                             generate_proxy=generate_proxy,
                             progress_cb=_progress,
+                            cancel_event=cancel_ev,
                         )
                         with store.lock:
                             j = store.open_jobs.get(job_id)
-                            if j:
+                            if j and not cancel_ev.is_set():
                                 j.status = "completed"
                                 j.progress = 1.0
                                 j.message = f"Loaded {state.video.filename}"
@@ -467,7 +624,7 @@ def create_app() -> FastAPI:
                         dest.unlink(missing_ok=True)
                         with store.lock:
                             j = store.open_jobs.get(job_id)
-                            if j:
+                            if j and not cancel_ev.is_set():
                                 j.status = "failed"
                                 j.error = str(getattr(exc, "detail", exc))
                                 j.message = f"Failed to load upload: {j.error}"
@@ -499,6 +656,7 @@ def create_app() -> FastAPI:
             state = store.sessions.get(session_id)
             if state is None:
                 raise HTTPException(status_code=404, detail="Session not found")
+            store.sessions.move_to_end(session_id)
             return {
                 "session_id": state.session_id,
                 "video": state.video.model_dump(),
@@ -565,8 +723,19 @@ def create_app() -> FastAPI:
             state = store.sessions.get(session_id)
             if state is None:
                 raise HTTPException(status_code=404, detail="Session not found")
+            # Cancel any superseded scan for this session
+            prev_jid = store.active_analyze_by_session.get(session_id)
+            if prev_jid:
+                store.cancel_job(prev_jid)
+
+            state.analysis_revision += 1
+            my_an_rev = state.analysis_revision
+            state.slice_revision = 0
             video_snapshot = state.video.model_copy(deep=True)
+
             job_id = uuid.uuid4().hex[:12]
+            cancel_ev = store.register_cancel_event(job_id)
+            store.active_analyze_by_session[session_id] = job_id
             job = AnalyzeJobStatus(
                 job_id=job_id,
                 session_id=session_id,
@@ -581,41 +750,65 @@ def create_app() -> FastAPI:
             def _progress(pct: float, msg: str) -> None:
                 with store.lock:
                     j = store.analyze_jobs.get(job_id)
-                    if j:
+                    if j and j.status not in TERMINAL_STATUSES:
                         j.status = "running"
                         j.progress = round(float(pct), 4)
                         j.message = msg
 
-            try:
-                _progress(0.01, "Starting video analysis...")
-                signals = analyze_video(video_snapshot, req.analyze_options, progress_cb=_progress)
-                clips = slice_throws(signals, video_snapshot.duration, req.slice_options)
-                result = AnalysisResult(
-                    session_id=session_id,
-                    video=video_snapshot,
-                    analyze_options=req.analyze_options,
-                    slice_options=req.slice_options,
-                    signals=signals,
-                    clips=clips,
-                )
-                with store.lock:
-                    st = store.sessions.get(session_id)
-                    if st is not None:
-                        st.signals = signals
-                        st.analysis = result
-                    j = store.analyze_jobs.get(job_id)
-                    if j:
-                        j.status = "completed"
-                        j.progress = 1.0
-                        j.message = f"Detected {len(clips)} throw(s) in {signals.processing_seconds:.1f}s"
-                        j.result = result
-            except Exception as exc:
-                with store.lock:
-                    j = store.analyze_jobs.get(job_id)
-                    if j:
-                        j.status = "failed"
-                        j.error = str(exc)
-                        j.message = f"Analysis failed: {exc}"
+            with store.compute_sem:
+                try:
+                    if cancel_ev.is_set():
+                        return
+                    _progress(0.01, "Starting video analysis...")
+                    signals = analyze_video(
+                        video_snapshot,
+                        req.analyze_options,
+                        progress_cb=_progress,
+                        cancel_event=cancel_ev,
+                    )
+                    if cancel_ev.is_set():
+                        return
+                    eff_dur = video_snapshot.duration
+                    if eff_dur <= 0.0 and signals.times:
+                        eff_dur = round(float(signals.times[-1]), 3)
+                        video_snapshot.duration = eff_dur
+                    clips = slice_throws(signals, eff_dur, req.slice_options)
+                    result = AnalysisResult(
+                        session_id=session_id,
+                        video=video_snapshot,
+                        analyze_options=req.analyze_options,
+                        slice_options=req.slice_options,
+                        signals=signals,
+                        clips=clips,
+                        analysis_revision=my_an_rev,
+                        slice_revision=0,
+                    )
+                    with store.lock:
+                        st = store.sessions.get(session_id)
+                        if st is not None and st.analysis_revision == my_an_rev:
+                            if st.video.duration <= 0.0 and eff_dur > 0.0:
+                                st.video.duration = eff_dur
+                            st.signals_revision += 1
+                            st.slice_revision = 0
+                            st.signals = signals
+                            st.analysis = result
+                        j = store.analyze_jobs.get(job_id)
+                        if j and not cancel_ev.is_set():
+                            j.status = "completed"
+                            j.progress = 1.0
+                            j.message = f"Detected {len(clips)} throw(s) in {signals.processing_seconds:.1f}s"
+                            j.result = result
+                except Exception as exc:
+                    with store.lock:
+                        j = store.analyze_jobs.get(job_id)
+                        if j and not cancel_ev.is_set():
+                            j.status = "failed"
+                            j.error = str(exc)
+                            j.message = f"Analysis failed: {exc}"
+                finally:
+                    with store.lock:
+                        if store.active_analyze_by_session.get(session_id) == job_id:
+                            store.active_analyze_by_session.pop(session_id, None)
 
         store.executor.submit(_worker)
         return job_snap
@@ -626,20 +819,39 @@ def create_app() -> FastAPI:
             state = store.sessions.get(session_id)
             if state is None:
                 raise HTTPException(status_code=404, detail="Session not found")
+            prev_jid = store.active_analyze_by_session.get(session_id)
+            if prev_jid:
+                store.cancel_job(prev_jid)
+            state.analysis_revision += 1
+            my_an_rev = state.analysis_revision
+            state.slice_revision = 0
             video_snapshot = state.video.model_copy(deep=True)
-        signals = analyze_video(video_snapshot, req.analyze_options)
-        clips = slice_throws(signals, video_snapshot.duration, req.slice_options)
-        result = AnalysisResult(
-            session_id=session_id,
-            video=video_snapshot,
-            analyze_options=req.analyze_options,
-            slice_options=req.slice_options,
-            signals=signals,
-            clips=clips,
-        )
+
+        with store.compute_sem:
+            signals = analyze_video(video_snapshot, req.analyze_options)
+            eff_dur = video_snapshot.duration
+            if eff_dur <= 0.0 and signals.times:
+                eff_dur = round(float(signals.times[-1]), 3)
+                video_snapshot.duration = eff_dur
+            clips = slice_throws(signals, eff_dur, req.slice_options)
+            result = AnalysisResult(
+                session_id=session_id,
+                video=video_snapshot,
+                analyze_options=req.analyze_options,
+                slice_options=req.slice_options,
+                signals=signals,
+                clips=clips,
+                analysis_revision=my_an_rev,
+                slice_revision=0,
+            )
+
         with store.lock:
             st = store.sessions.get(session_id)
-            if st is not None:
+            if st is not None and st.analysis_revision == my_an_rev:
+                if st.video.duration <= 0.0 and eff_dur > 0.0:
+                    st.video.duration = eff_dur
+                st.signals_revision += 1
+                st.slice_revision = 0
                 st.signals = signals
                 st.analysis = result
         return result
@@ -666,19 +878,34 @@ def create_app() -> FastAPI:
                 )
             signals = state.signals
             duration = state.video.duration
+            orig_an_rev = state.analysis_revision
+            orig_sig_rev = state.signals_revision
+            state.slice_revision += 1
+            my_sl_rev = state.slice_revision
 
         clips = slice_throws(signals, duration, options)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         with store.lock:
             st = store.sessions.get(session_id)
-            if st is not None and st.analysis is not None:
+            if (
+                st is not None
+                and st.analysis is not None
+                and st.signals_revision == orig_sig_rev
+                and st.slice_revision == my_sl_rev
+            ):
                 st.analysis = st.analysis.model_copy(
-                    update={"slice_options": options, "clips": clips}
+                    update={
+                        "slice_options": options,
+                        "clips": clips,
+                        "slice_revision": my_sl_rev,
+                    }
                 )
 
         return {
             "session_id": session_id,
+            "analysis_revision": orig_an_rev,
+            "slice_revision": my_sl_rev,
             "slice_options": options.model_dump(),
             "clips": [c.model_dump() for c in clips],
             "elapsed_ms": elapsed_ms,
@@ -692,6 +919,7 @@ def create_app() -> FastAPI:
                 raise HTTPException(status_code=404, detail="Session not found")
             video_snapshot = state.video.model_copy(deep=True)
             job_id = uuid.uuid4().hex[:12]
+            cancel_ev = store.register_cancel_event(job_id)
             job = ExportJobStatus(
                 job_id=job_id,
                 session_id=session_id,
@@ -706,34 +934,39 @@ def create_app() -> FastAPI:
             def _progress(pct: float, msg: str) -> None:
                 with store.lock:
                     j = store.export_jobs.get(job_id)
-                    if j:
+                    if j and j.status not in TERMINAL_STATUSES:
                         j.status = "running"
                         j.progress = round(float(pct), 4)
                         j.message = msg
 
-            try:
-                _progress(0.01, "Starting FFmpeg export...")
-                out_dir, enc, files = export_session_clips(
-                    video=video_snapshot,
-                    options=options,
-                    progress_cb=_progress,
-                )
-                with store.lock:
-                    j = store.export_jobs.get(job_id)
-                    if j:
-                        j.status = "completed"
-                        j.progress = 1.0
-                        j.output_dir = str(out_dir)
-                        j.encoder_used = enc
-                        j.files = files
-                        j.message = f"Exported {len(files)} file(s) using {enc}"
-            except Exception as exc:
-                with store.lock:
-                    j = store.export_jobs.get(job_id)
-                    if j:
-                        j.status = "failed"
-                        j.error = str(exc)
-                        j.message = f"Export failed: {exc}"
+            with store.compute_sem:
+                try:
+                    if cancel_ev.is_set():
+                        return
+                    _progress(0.01, "Starting FFmpeg export...")
+                    out_dir, enc, files, warnings = export_session_clips_detailed(
+                        video=video_snapshot,
+                        options=options,
+                        progress_cb=_progress,
+                        cancel_event=cancel_ev,
+                    )
+                    with store.lock:
+                        j = store.export_jobs.get(job_id)
+                        if j and not cancel_ev.is_set():
+                            j.status = "completed"
+                            j.progress = 1.0
+                            j.output_dir = str(out_dir)
+                            j.encoder_used = enc
+                            j.files = files
+                            j.warnings = warnings
+                            j.message = f"Exported {len(files)} file(s) using {enc}"
+                except Exception as exc:
+                    with store.lock:
+                        j = store.export_jobs.get(job_id)
+                        if j and not cancel_ev.is_set():
+                            j.status = "failed"
+                            j.error = str(exc)
+                            j.message = f"Export failed: {exc}"
 
         store.executor.submit(_worker)
         return job_snap
@@ -756,21 +989,50 @@ def create_app() -> FastAPI:
         if match is None:
             raise HTTPException(status_code=404, detail="Exported file not found")
         file_path = Path(match.path)
-        if not file_path.exists():
-            raise HTTPException(status_code=404, detail="Exported file missing on disk")
-        return FileResponse(
-            path=str(file_path),
-            filename=match.filename,
-            media_type="video/mp4",
-        )
+        try:
+            fh = open(file_path, "rb")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Exported file missing on disk") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Could not open exported file: {exc}") from exc
 
-    # Serve frontend assets
-    if WEB_DIR.exists():
-        app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+        try:
+            # Validate the exact opened file descriptor so a concurrent replacement cannot swap bytes
+            st = os.fstat(fh.fileno())
+            if match.mtime_ns > 0 and (st.st_mtime_ns != match.mtime_ns or st.st_size != match.size_bytes):
+                raise HTTPException(
+                    status_code=409,
+                    detail="This exported file was replaced by a newer export. Download from the latest export instead.",
+                )
+
+            ascii_fallback = re.sub(r"[^\x20-\x7e]+", "_", match.filename).replace('"', "").replace("\\", "_")
+            ascii_fallback = ascii_fallback.strip(" _") or "export.mp4"
+            utf8_encoded = quote(match.filename, safe="")
+            headers = {
+                "Content-Length": str(st.st_size),
+                "Content-Disposition": (
+                    f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_encoded}"
+                ),
+                "Cache-Control": "no-store",
+            }
+            return StreamingResponse(
+                _iter_opened_file(fh),
+                status_code=200,
+                headers=headers,
+                media_type="video/mp4",
+            )
+        except Exception:
+            fh.close()
+            raise
+
+    # Serve packaged frontend assets
+    web_dir = _resolve_web_dir()
+    if web_dir.exists():
+        app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")
 
         @app.get("/", response_class=HTMLResponse)
         def serve_index():
-            index_file = WEB_DIR / "index.html"
+            index_file = web_dir / "index.html"
             if not index_file.exists():
                 return HTMLResponse("<h1>ThrowTrim UI not built yet</h1>", status_code=200)
             return HTMLResponse(index_file.read_text(encoding="utf-8"))

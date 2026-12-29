@@ -33,6 +33,7 @@ throwtrim = "throwtrim.cli:main"
 include = ["throwtrim*"]
 
 [tool.setuptools.package-data]
+"throwtrim" = ["web/*"]
 "throwtrim.recognition" = ["weights/*.npz"]
 
 [tool.pytest.ini_options]

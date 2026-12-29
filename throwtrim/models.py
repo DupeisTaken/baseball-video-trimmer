@@ -61,6 +61,14 @@ class VideoInfo(BaseModel):
     is_hevc: bool = False
     preview_url: str = ""
     proxy_generated: bool = False
+    proxy_error: Optional[str] = None
+    preview_fps: float = 0.0
+    video_stream_index: int = 0
+    audio_stream_index: Optional[int] = None
+    video_start_time: float = 0.0
+    audio_start_time: float = 0.0
+    transfer_characteristics: str = ""
+    is_hdr: bool = False
 
 
 class AnalyzeOptions(BaseModel):
@@ -157,6 +165,8 @@ class AnalysisResult(BaseModel):
     slice_options: SliceOptions
     signals: TimelineSignals
     clips: list[ThrowClip]
+    analysis_revision: int = 0
+    slice_revision: int = 0
 
 
 class ExportClipSpec(BaseModel):
@@ -177,6 +187,7 @@ class ExportOptions(BaseModel):
     output_dir: Optional[str] = None
     filename_prefix: Optional[str] = None
     clips: list[ExportClipSpec] = Field(default_factory=list)
+    allow_overwrite_other_source: bool = False
 
 
 class ExportFileRecord(BaseModel):
@@ -186,24 +197,27 @@ class ExportFileRecord(BaseModel):
     duration: float
     size_bytes: int
     clip_index: Optional[int] = None
+    mtime_ns: int = 0
+    keyframe_adjusted: bool = False
 
 
 class ExportJobStatus(BaseModel):
     job_id: str
     session_id: str
-    status: Literal["queued", "running", "completed", "failed"]
+    status: Literal["queued", "running", "completed", "failed", "cancelled"]
     progress: float = 0.0
     message: str = ""
     output_dir: str = ""
     encoder_used: str = ""
     files: list[ExportFileRecord] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     error: Optional[str] = None
 
 
 class AnalyzeJobStatus(BaseModel):
     job_id: str
     session_id: str
-    status: Literal["queued", "running", "completed", "failed"]
+    status: Literal["queued", "running", "completed", "failed", "cancelled"]
     progress: float = 0.0
     message: str = ""
     result: Optional[AnalysisResult] = None
@@ -222,7 +236,7 @@ class AnalyzeRequest(BaseModel):
 
 class OpenJobStatus(BaseModel):
     job_id: str
-    status: Literal["queued", "running", "completed", "failed"]
+    status: Literal["queued", "running", "completed", "failed", "cancelled"]
     progress: float = 0.0
     message: str = ""
     session_id: Optional[str] = None

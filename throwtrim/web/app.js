@@ -1,11 +1,15 @@
 (() => {
   "use strict";
 
+  const MAX_UNDO_STEPS = 30;
+  const MAX_TIMELINE_ZOOM = 20;
+
   const state = {
     sessionId: null,
     video: null,
     signals: null,
     clips: [],
+    undoStack: [],
     activeClipId: null,
     userRoi: null,
     drawingRoiMode: false,
@@ -14,15 +18,25 @@
     manualCounter: 1,
     sliceDebounceTimer: null,
     sliceSeq: 0,
+    sliceDirtyDuringAnalyze: false,
+    analyzing: false,
+    activeAnalyzeJobId: null,
+    exportActive: false,
+    activeExportJobId: null,
     openPollTimer: null,
     openSeq: 0,
     activeUploadXhr: null,
     analyzePollTimer: null,
     exportPollTimer: null,
     clipPlaybackStopAt: null,
+    rvfcHandle: null,
     dragDepth: 0,
     lastFocusEl: null,
     timelineDrag: null,
+    dragSeekRaf: null,
+    pendingDragSeekTime: null,
+    timelineZoom: 1.0,
+    timelineViewStart: 0.0,
     analyzeOptions: {
       tracking_mode: "auto",
       detection_backend: "hybrid",
@@ -84,6 +98,9 @@
     videoPlayer: $("videoPlayer"),
     roiCanvas: $("roiCanvas"),
     roiHint: $("roiHint"),
+    mediaAlert: $("mediaAlert"),
+    mediaAlertText: $("mediaAlertText"),
+    retryMediaBtn: $("retryMediaBtn"),
     playPauseBtn: $("playPauseBtn"),
     playIcon: $("playIcon"),
     pauseIcon: $("pauseIcon"),
@@ -97,14 +114,29 @@
     timelineWrap: $("timelineWrap"),
     timelineCanvas: $("timelineCanvas"),
     timelineTooltip: $("timelineTooltip"),
+    zoomOutBtn: $("zoomOutBtn"),
+    zoomInBtn: $("zoomInBtn"),
+    zoomReadout: $("zoomReadout"),
+    zoomResetBtn: $("zoomResetBtn"),
+    timelinePanWrap: $("timelinePanWrap"),
+    timelinePanSlider: $("timelinePanSlider"),
     analysisProgress: $("analysisProgress"),
     analysisProgressText: $("analysisProgressText"),
     analysisProgressPct: $("analysisProgressPct"),
     analysisProgressFill: $("analysisProgressFill"),
+    cancelAnalysisBtn: $("cancelAnalysisBtn"),
     clipCountSummary: $("clipCountSummary"),
     clipList: $("clipList"),
+    undoClipsBtn: $("undoClipsBtn"),
     keepAllBtn: $("keepAllBtn"),
     skipAllBtn: $("skipAllBtn"),
+    activeClipBar: $("activeClipBar"),
+    activeClipLabel: $("activeClipLabel"),
+    clipStartInput: $("clipStartInput"),
+    clipEndInput: $("clipEndInput"),
+    setInNowBtn: $("setInNowBtn"),
+    setOutNowBtn: $("setOutNowBtn"),
+    resetTrimBtn: $("resetTrimBtn"),
     roiStatusText: $("roiStatusText"),
     sliceSpeedMeta: $("sliceSpeedMeta"),
     exportBtn: $("exportBtn"),
@@ -112,9 +144,11 @@
     exportProgressText: $("exportProgressText"),
     exportProgressPct: $("exportProgressPct"),
     exportProgressFill: $("exportProgressFill"),
+    cancelExportBtn: $("cancelExportBtn"),
     exportResults: $("exportResults"),
     exportSummaryTitle: $("exportSummaryTitle"),
     exportOutputDirText: $("exportOutputDirText"),
+    exportWarningsList: $("exportWarningsList"),
     exportFileList: $("exportFileList"),
     openModalBackdrop: $("openModalBackdrop"),
     closeModalBtn: $("closeModalBtn"),
@@ -127,6 +161,140 @@
     browserList: $("browserList"),
     toastHost: $("toastHost"),
   };
+
+  function getEffectiveDuration() {
+    const vd =
+      state.video && Number.isFinite(state.video.duration) && state.video.duration > 0
+        ? state.video.duration
+        : 0;
+    const pd =
+      Number.isFinite(els.videoPlayer.duration) && els.videoPlayer.duration > 0
+        ? els.videoPlayer.duration
+        : 0;
+    const sd =
+      state.signals && state.signals.times && state.signals.times.length
+        ? Number(state.signals.times[state.signals.times.length - 1]) || 0
+        : 0;
+    const cd = state.clips.length
+      ? Math.max(...state.clips.map((c) => Number(c.end_time) || 0))
+      : 0;
+    return Math.max(vd, pd, sd, cd, 0);
+  }
+
+  function getPreviewFrameStep() {
+    if (!state.video) return 1 / 30;
+    const previewFps =
+      state.video.preview_fps && state.video.preview_fps > 0
+        ? state.video.preview_fps
+        : state.video.proxy_generated
+          ? 30
+          : state.video.fps || 30;
+    return 1 / Math.max(1, Math.min(60, previewFps));
+  }
+
+  function cloneClips(clips) {
+    return clips.map((c) => ({
+      ...c,
+      gestures: Array.isArray(c.gestures) ? c.gestures.map((g) => ({ ...g })) : [],
+    }));
+  }
+
+  function pushUndoSnapshot() {
+    if (!state.clips.length) return;
+    state.undoStack.push({
+      clips: cloneClips(state.clips),
+      activeClipId: state.activeClipId,
+    });
+    if (state.undoStack.length > MAX_UNDO_STEPS) {
+      state.undoStack.shift();
+    }
+    updateUndoUi();
+  }
+
+  function updateUndoUi() {
+    if (els.undoClipsBtn) {
+      els.undoClipsBtn.classList.toggle("hidden", state.undoStack.length === 0);
+    }
+  }
+
+  function undoLastClipEdit() {
+    const snap = state.undoStack.pop();
+    if (!snap) return;
+    state.clips = snap.clips;
+    state.activeClipId = snap.activeClipId;
+    updateUndoUi();
+    updateTimelineStats();
+    renderClips();
+    drawTimeline();
+    toast("Undid last clip edit");
+  }
+
+  /**
+   * Reconcile newly sliced/scanned clips against prior user edits (manual_kept, manual_trim,
+   * and manual-* clips) using global nearest 1-to-1 peak matching.
+   */
+  function reconcileClips(newClips, prevClips) {
+    const manuals = cloneClips(prevClips.filter((c) => String(c.id).startsWith("manual-")));
+    const prevEdited = prevClips.filter(
+      (c) =>
+        !String(c.id).startsWith("manual-") &&
+        (c.manual_trim || c.manual_kept || c.manual_override)
+    );
+
+    const fresh = cloneClips(newClips).map((c) => ({
+      ...c,
+      manual_trim: false,
+      manual_kept: false,
+      manual_override: false,
+    }));
+
+    const pairs = [];
+    for (let pi = 0; pi < prevEdited.length; pi++) {
+      const prev = prevEdited[pi];
+      const pPeak = Number.isFinite(prev.peak_time)
+        ? prev.peak_time
+        : (prev.start_time + prev.end_time) * 0.5;
+      for (let ni = 0; ni < fresh.length; ni++) {
+        const next = fresh[ni];
+        const nPeak = Number.isFinite(next.peak_time)
+          ? next.peak_time
+          : (next.start_time + next.end_time) * 0.5;
+        const dist = Math.abs(pPeak - nPeak);
+        if (dist <= 0.65) {
+          pairs.push({ pi, ni, dist });
+        }
+      }
+    }
+    pairs.sort((a, b) => a.dist - b.dist);
+
+    const matchedPrev = new Set();
+    const matchedNext = new Set();
+    for (const { pi, ni } of pairs) {
+      if (matchedPrev.has(pi) || matchedNext.has(ni)) continue;
+      matchedPrev.add(pi);
+      matchedNext.add(ni);
+      const prev = prevEdited[pi];
+      const target = fresh[ni];
+      if (prev.manual_trim) {
+        target.start_time = prev.start_time;
+        target.end_time = prev.end_time;
+        target.manual_trim = true;
+        target.gesture_trimmed = false;
+      }
+      if (prev.manual_kept) {
+        target.kept = prev.kept;
+        target.manual_kept = true;
+      }
+      target.manual_override = Boolean(target.manual_trim || target.manual_kept);
+    }
+
+    const unmatchedEditCount = prevEdited.length - matchedPrev.size;
+    const merged = [...fresh, ...manuals].sort((a, b) => a.start_time - b.start_time);
+    merged.forEach((c, idx) => {
+      c.index = idx + 1;
+    });
+    return { clips: merged, unmatchedEditCount };
+  }
 
   function formatTime(sec) {
     if (!Number.isFinite(sec) || sec < 0) sec = 0;
@@ -156,7 +324,17 @@
       el.style.opacity = "0";
       el.style.transform = "translateY(6px)";
       setTimeout(() => el.remove(), 200);
-    }, 3200);
+    }, 3400);
+  }
+
+  function showMediaAlert(message) {
+    if (!message) {
+      els.mediaAlert.classList.add("hidden");
+      els.mediaAlertText.textContent = "";
+      return;
+    }
+    els.mediaAlertText.textContent = message;
+    els.mediaAlert.classList.remove("hidden");
   }
 
   async function api(url, opts = {}) {
@@ -201,6 +379,49 @@
     });
   }
 
+  function setSliderUi(sliderId, valId, value, suffix = "", digits = 2) {
+    const sl = $(sliderId);
+    const out = $(valId);
+    if (sl) sl.value = String(value);
+    if (out) out.textContent = `${Number(value).toFixed(digits)}${suffix}`;
+  }
+
+  function hydrateControlsFromAnalysis(analysis) {
+    if (!analysis) return;
+    if (analysis.analyze_options) {
+      const ao = analysis.analyze_options;
+      state.analyzeOptions = { ...state.analyzeOptions, ...ao };
+      setSegmentedValue("trackingModeGroup", ao.tracking_mode || "auto");
+      setSegmentedValue("backendGroup", ao.detection_backend || "hybrid");
+      $("useAudioToggle").checked = Boolean(ao.use_audio);
+      setSliderUi("analysisFpsSlider", "analysisFpsVal", ao.analysis_fps ?? 15, " fps", 0);
+      state.userRoi = ao.tracking_mode === "roi" && ao.roi ? { ...ao.roi } : null;
+    }
+    if (analysis.slice_options) {
+      const so = analysis.slice_options;
+      state.sliceOptions = { ...state.sliceOptions, ...so };
+      setSliderUi("sensitivitySlider", "sensitivityVal", so.sensitivity ?? 0.55, "", 2);
+      setSliderUi("minGapSlider", "minGapVal", so.min_throw_gap ?? 2.0, " s", 1);
+      setSegmentedValue("tightnessGroup", so.tightness || "full_motion");
+      setSliderUi("prePadSlider", "prePadVal", so.pre_pad ?? 0.55, " s", 2);
+      setSliderUi("postPadSlider", "postPadVal", so.post_pad ?? 0.7, " s", 2);
+      setSliderUi("minDurSlider", "minDurVal", so.min_clip_duration ?? 0.7, " s", 1);
+      setSliderUi("maxDurSlider", "maxDurVal", so.max_clip_duration ?? 16.0, " s", 1);
+      setSegmentedValue("gestureFilterGroup", so.gesture_filter_mode || "all");
+      $("excludeGestureToggle").checked = Boolean(so.exclude_gesture_from_clip);
+      setSliderUi("gestureThresholdSlider", "gestureThresholdVal", so.gesture_threshold ?? 0.55, "", 2);
+      setSliderUi("gestureBufferSlider", "gestureBufferVal", so.gesture_cut_buffer ?? 0.15, " s", 2);
+      setSliderUi("winStartSlider", "winStartVal", so.gesture_window_start ?? 0.45, " s", 2);
+      setSliderUi("winEndSlider", "winEndVal", so.gesture_window_end ?? 6.0, " s", 1);
+      const enabledSet = new Set(so.enabled_gestures || []);
+      $("gestureChecklist")
+        .querySelectorAll('input[type="checkbox"]')
+        .forEach((cb) => {
+          cb.checked = enabledSet.has(cb.value);
+        });
+    }
+  }
+
   async function loadSystemInfo() {
     try {
       const info = await api("/api/system");
@@ -228,23 +449,40 @@
     clearTimeout(state.analyzePollTimer);
     clearTimeout(state.exportPollTimer);
     clearTimeout(state.sliceDebounceTimer);
+    cancelClipStopWatcher();
     state.clipPlaybackStopAt = null;
+    state.analyzing = false;
+    state.activeAnalyzeJobId = null;
+    state.exportActive = false;
+    state.activeExportJobId = null;
+    state.sliceDirtyDuringAnalyze = false;
+    state.undoStack = [];
+    state.timelineZoom = 1.0;
+    state.timelineViewStart = 0.0;
 
     state.sessionId = payload.session_id;
     state.video = payload.video;
     state.signals = payload.analysis ? payload.analysis.signals : null;
-    state.clips = payload.analysis ? payload.analysis.clips : [];
+    state.clips = payload.analysis ? cloneClips(payload.analysis.clips) : [];
     state.activeClipId = state.clips.length ? state.clips[0].id : null;
     state.userRoi = null;
     state.analyzeOptions.roi = null;
     setDrawingRoi(false);
 
+    if (payload.analysis) {
+      hydrateControlsFromAnalysis(payload.analysis);
+    }
+
     els.analysisProgress.classList.add("hidden");
+    els.cancelAnalysisBtn.classList.add("hidden");
     els.exportProgress.classList.add("hidden");
+    els.cancelExportBtn.classList.add("hidden");
     els.exportResults.classList.add("hidden");
+    showMediaAlert(payload.video.proxy_error || "");
 
     const v = state.video;
-    els.sessionSummary.textContent = `${v.filename} · ${v.display_width}x${v.display_height} · ${Math.round(v.fps)} fps · ${v.duration.toFixed(1)}s`;
+    const durTxt = v.duration > 0 ? `${v.duration.toFixed(1)}s` : "unknown duration";
+    els.sessionSummary.textContent = `${v.filename} · ${v.display_width}x${v.display_height} · ${Math.round(v.fps)} fps · ${durTxt}`;
 
     els.emptyStage.classList.add("hidden");
     els.videoStage.classList.remove("hidden");
@@ -259,6 +497,8 @@
     els.analyzeTopBtn.textContent = alreadyAnalyzed ? "Re-scan" : "Find throws";
     els.reanalyzeBtn.disabled = false;
 
+    updateUndoUi();
+    updateZoomUi();
     updateTimelineStats();
     updateRoiUi();
     renderClips();
@@ -269,6 +509,7 @@
 
   function showLoadProgress(message, pct = null) {
     els.analysisProgress.classList.remove("hidden");
+    els.cancelAnalysisBtn.classList.add("hidden");
     els.analysisProgressText.textContent = message;
     if (pct === null) {
       els.analysisProgressPct.textContent = "";
@@ -282,11 +523,11 @@
 
   function hideLoadProgress() {
     els.analysisProgress.classList.add("hidden");
+    els.cancelAnalysisBtn.classList.add("hidden");
   }
 
   function cancelInFlightLoads() {
     clearTimeout(state.openPollTimer);
-    clearTimeout(state.analyzePollTimer);
     if (state.activeUploadXhr) {
       try {
         state.activeUploadXhr.abort();
@@ -295,7 +536,7 @@
     }
     els.quickPathOpenBtn.disabled = false;
     els.modalOpenPathBtn.disabled = false;
-    if (state.sessionId) {
+    if (state.sessionId && !state.analyzing) {
       els.analyzeTopBtn.disabled = false;
       els.reanalyzeBtn.disabled = false;
     }
@@ -325,9 +566,9 @@
             analysis: st.analysis,
           });
           if (onDone) onDone();
-        } else if (st.status === "failed") {
+        } else if (st.status === "failed" || st.status === "cancelled") {
           hideLoadProgress();
-          toast(st.error || "Could not open video", "error");
+          if (st.status === "failed") toast(st.error || "Could not open video", "error");
           if (onDone) onDone();
         } else {
           state.openPollTimer = setTimeout(poll, 260);
@@ -458,15 +699,19 @@
     if (!state.sessionId) return;
     const activeSid = state.sessionId;
     clearTimeout(state.analyzePollTimer);
+    state.analyzing = true;
+    state.sliceDirtyDuringAnalyze = false;
     els.analyzeTopBtn.disabled = true;
     els.reanalyzeBtn.disabled = true;
     els.analysisProgress.classList.remove("hidden");
+    els.cancelAnalysisBtn.classList.remove("hidden");
     els.analysisProgressText.textContent = "Scanning throws...";
     els.analysisProgressPct.textContent = "0%";
     els.analysisProgressFill.style.width = "2%";
 
+    const effectiveRoi = state.analyzeOptions.tracking_mode === "roi" ? state.userRoi : null;
     const reqBody = {
-      analyze_options: { ...state.analyzeOptions, roi: state.userRoi },
+      analyze_options: { ...state.analyzeOptions, roi: effectiveRoi },
       slice_options: { ...state.sliceOptions },
     };
 
@@ -476,22 +721,35 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(reqBody),
       });
+      state.activeAnalyzeJobId = job.job_id;
 
       const poll = async () => {
-        if (state.sessionId !== activeSid) return;
+        if (state.sessionId !== activeSid || state.activeAnalyzeJobId !== job.job_id) return;
         try {
           const st = await api(`/api/analyze-jobs/${job.job_id}`);
-          if (state.sessionId !== activeSid) return;
+          if (state.sessionId !== activeSid || state.activeAnalyzeJobId !== job.job_id) return;
           const pct = Math.round((st.progress || 0) * 100);
           els.analysisProgressText.textContent = st.message || "Scanning...";
           els.analysisProgressPct.textContent = `${pct}%`;
           els.analysisProgressFill.style.width = `${Math.max(3, pct)}%`;
 
           if (st.status === "completed" && st.result) {
+            state.analyzing = false;
+            state.activeAnalyzeJobId = null;
+            if (st.result.video && st.result.video.duration > 0 && state.video && state.video.duration <= 0) {
+              state.video.duration = st.result.video.duration;
+            }
+            const hadEdits = state.clips.some(
+              (c) => String(c.id).startsWith("manual-") || c.manual_trim || c.manual_kept
+            );
             state.signals = st.result.signals;
-            state.clips = st.result.clips;
-            state.activeClipId = state.clips.length ? state.clips[0].id : null;
+            const { clips: merged, unmatchedEditCount } = reconcileClips(st.result.clips, state.clips);
+            state.clips = merged;
+            if (!state.clips.some((c) => c.id === state.activeClipId)) {
+              state.activeClipId = state.clips.length ? state.clips[0].id : null;
+            }
             els.analysisProgress.classList.add("hidden");
+            els.cancelAnalysisBtn.classList.add("hidden");
             els.analyzeTopBtn.disabled = false;
             els.analyzeTopBtn.className = "btn btn-secondary";
             els.analyzeTopBtn.textContent = "Re-scan";
@@ -501,21 +759,41 @@
             renderClips();
             drawTimeline();
             drawRoiOverlay();
-            if (state.clips.length) {
+            if (state.clips.length && !hadEdits) {
               seekTo(state.clips[0].start_time);
             }
-            toast(`Found ${state.clips.length} throw(s)`, "success");
-          } else if (st.status === "failed") {
+            if (unmatchedEditCount > 0) {
+              toast(
+                `Found ${st.result.clips.length} throw(s); ${unmatchedEditCount} prior edit(s) could not be matched to new peaks.`,
+                "info"
+              );
+            } else {
+              toast(`Found ${st.result.clips.length} throw(s)`, "success");
+            }
+            if (state.sliceDirtyDuringAnalyze) {
+              state.sliceDirtyDuringAnalyze = false;
+              scheduleReslice();
+            }
+          } else if (st.status === "failed" || st.status === "cancelled") {
+            state.analyzing = false;
+            state.activeAnalyzeJobId = null;
             els.analysisProgress.classList.add("hidden");
+            els.cancelAnalysisBtn.classList.add("hidden");
             els.analyzeTopBtn.disabled = false;
             els.reanalyzeBtn.disabled = false;
-            toast(st.error || "Analysis failed", "error");
+            toast(
+              st.status === "cancelled" ? "Analysis cancelled" : st.error || "Analysis failed",
+              st.status === "cancelled" ? "info" : "error"
+            );
           } else {
             state.analyzePollTimer = setTimeout(poll, 280);
           }
         } catch (err) {
-          if (state.sessionId !== activeSid) return;
+          if (state.sessionId !== activeSid || state.activeAnalyzeJobId !== job.job_id) return;
+          state.analyzing = false;
+          state.activeAnalyzeJobId = null;
           els.analysisProgress.classList.add("hidden");
+          els.cancelAnalysisBtn.classList.add("hidden");
           els.analyzeTopBtn.disabled = false;
           els.reanalyzeBtn.disabled = false;
           toast(err.message || "Lost connection while scanning", "error");
@@ -523,7 +801,10 @@
       };
       state.analyzePollTimer = setTimeout(poll, 220);
     } catch (err) {
+      state.analyzing = false;
+      state.activeAnalyzeJobId = null;
       els.analysisProgress.classList.add("hidden");
+      els.cancelAnalysisBtn.classList.add("hidden");
       els.analyzeTopBtn.disabled = false;
       els.reanalyzeBtn.disabled = false;
       toast(err.message || "Failed to start analysis", "error");
@@ -531,6 +812,9 @@
   }
 
   function scheduleReslice() {
+    if (state.analyzing) {
+      state.sliceDirtyDuringAnalyze = true;
+    }
     if (!state.sessionId || !state.signals) {
       drawTimeline();
       return;
@@ -547,21 +831,8 @@
         });
         if (reqSeq !== state.sliceSeq || state.sessionId !== activeSid) return;
 
-        const manuals = state.clips.filter((c) => c.id.startsWith("manual-"));
-        const prevTrims = state.clips.filter((c) => c.manual_trim && !c.id.startsWith("manual-"));
-        const merged = res.clips.map((nc) => {
-          const match = prevTrims.find((p) => Math.abs((p.peak_time || 0) - (nc.peak_time || 0)) <= 0.5);
-          if (match) {
-            nc.start_time = match.start_time;
-            nc.end_time = match.end_time;
-            nc.manual_trim = true;
-            nc.manual_override = true;
-          }
-          return nc;
-        });
-
-        state.clips = [...merged, ...manuals].sort((a, b) => a.start_time - b.start_time);
-        state.clips.forEach((c, idx) => (c.index = idx + 1));
+        const { clips: merged } = reconcileClips(res.clips, state.clips);
+        state.clips = merged;
         if (!state.clips.some((c) => c.id === state.activeClipId)) {
           state.activeClipId = state.clips.length ? state.clips[0].id : null;
         }
@@ -594,15 +865,61 @@
 
   function seekTo(sec) {
     if (!state.video) return;
-    els.videoPlayer.currentTime = Math.max(0, Math.min(state.video.duration, sec));
+    const dur = getEffectiveDuration();
+    const clamped = dur > 0 ? Math.max(0, Math.min(dur, sec)) : Math.max(0, sec);
+    els.videoPlayer.currentTime = clamped;
     updateTimeReadout();
     drawTimeline();
+  }
+
+  function cancelClipStopWatcher() {
+    if (state.rvfcHandle !== null) {
+      if (typeof els.videoPlayer.cancelVideoFrameCallback === "function") {
+        try {
+          els.videoPlayer.cancelVideoFrameCallback(state.rvfcHandle);
+        } catch (_) {}
+      } else {
+        cancelAnimationFrame(state.rvfcHandle);
+      }
+      state.rvfcHandle = null;
+    }
+  }
+
+  function startClipStopWatcher() {
+    cancelClipStopWatcher();
+    if (state.clipPlaybackStopAt === null) return;
+    const check = (_now, metadata) => {
+      state.rvfcHandle = null;
+      if (state.clipPlaybackStopAt === null || els.videoPlayer.paused) return;
+      const cur = metadata && Number.isFinite(metadata.mediaTime)
+        ? metadata.mediaTime
+        : els.videoPlayer.currentTime;
+      if (cur >= state.clipPlaybackStopAt - 0.008) {
+        els.videoPlayer.pause();
+        state.clipPlaybackStopAt = null;
+        updateTimeReadout();
+        drawTimeline();
+        return;
+      }
+      if (typeof els.videoPlayer.requestVideoFrameCallback === "function") {
+        state.rvfcHandle = els.videoPlayer.requestVideoFrameCallback(check);
+      } else {
+        state.rvfcHandle = requestAnimationFrame(() => check(0, null));
+      }
+    };
+    if (typeof els.videoPlayer.requestVideoFrameCallback === "function") {
+      state.rvfcHandle = els.videoPlayer.requestVideoFrameCallback(check);
+    } else {
+      state.rvfcHandle = requestAnimationFrame(() => check(0, null));
+    }
   }
 
   function togglePlay() {
     if (!state.video) return;
     if (els.videoPlayer.paused) {
-      els.videoPlayer.play().catch(() => {});
+      els.videoPlayer.play().catch((err) => {
+        showMediaAlert(`Playback failed: ${err && err.message ? err.message : "Unsupported media format."}`);
+      });
     } else {
       els.videoPlayer.pause();
     }
@@ -616,38 +933,73 @@
 
   function updateTimeReadout() {
     const cur = els.videoPlayer.currentTime || 0;
-    const dur = state.video ? state.video.duration : els.videoPlayer.duration || 0;
+    const dur = getEffectiveDuration();
     els.timeReadout.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
   }
 
-  els.videoPlayer.addEventListener("play", updatePlayButton);
+  els.videoPlayer.addEventListener("play", () => {
+    updatePlayButton();
+    if (state.clipPlaybackStopAt !== null) startClipStopWatcher();
+  });
   els.videoPlayer.addEventListener("pause", () => {
     state.clipPlaybackStopAt = null;
+    cancelClipStopWatcher();
     updatePlayButton();
   });
   els.videoPlayer.addEventListener("timeupdate", () => {
     if (state.clipPlaybackStopAt !== null && els.videoPlayer.currentTime >= state.clipPlaybackStopAt) {
       els.videoPlayer.pause();
       state.clipPlaybackStopAt = null;
+      cancelClipStopWatcher();
     }
     updateTimeReadout();
     drawTimeline();
   });
   els.videoPlayer.addEventListener("loadedmetadata", () => {
     updateTimeReadout();
+    updateZoomUi();
     resizeCanvases();
+  });
+  els.videoPlayer.addEventListener("error", () => {
+    const code = els.videoPlayer.error ? els.videoPlayer.error.code : 0;
+    const extra = state.video && state.video.proxy_error ? ` ${state.video.proxy_error}` : "";
+    showMediaAlert(
+      `Browser could not decode this video (error code ${code}).${extra || " Try reopening to rebuild the H.264 preview proxy."}`
+    );
+  });
+  els.retryMediaBtn.addEventListener("click", () => {
+    if (!state.video) return;
+    showMediaAlert("");
+    if (state.video.path) {
+      openPath(state.video.path);
+    } else {
+      els.videoPlayer.load();
+    }
+  });
+
+  els.cancelAnalysisBtn.addEventListener("click", async () => {
+    if (!state.activeAnalyzeJobId) return;
+    try {
+      await api(`/api/jobs/${state.activeAnalyzeJobId}/cancel`, { method: "POST" });
+    } catch (_) {}
+  });
+  els.cancelExportBtn.addEventListener("click", async () => {
+    if (!state.activeExportJobId) return;
+    try {
+      await api(`/api/jobs/${state.activeExportJobId}/cancel`, { method: "POST" });
+    } catch (_) {}
   });
 
   els.playPauseBtn.addEventListener("click", togglePlay);
   els.stepBackBtn.addEventListener("click", () => {
     if (!state.video) return;
     els.videoPlayer.pause();
-    seekTo((els.videoPlayer.currentTime || 0) - 1 / Math.min(60, state.video.fps || 30));
+    seekTo((els.videoPlayer.currentTime || 0) - getPreviewFrameStep());
   });
   els.stepFwdBtn.addEventListener("click", () => {
     if (!state.video) return;
     els.videoPlayer.pause();
-    seekTo((els.videoPlayer.currentTime || 0) + 1 / Math.min(60, state.video.fps || 30));
+    seekTo((els.videoPlayer.currentTime || 0) + getPreviewFrameStep());
   });
 
   setupSegmented("previewSpeedGroup", (val) => {
@@ -685,11 +1037,16 @@
   }
 
   function updateRoiUi() {
-    const hasUser = Boolean(state.userRoi);
-    const autoRoi = !hasUser && state.signals ? state.signals.effective_roi : null;
-    els.clearRoiBtn.classList.toggle("hidden", !hasUser);
+    const isRoiMode = state.analyzeOptions.tracking_mode === "roi";
+    const hasUser = Boolean(state.userRoi) && isRoiMode;
+    const autoRoi = !hasUser && state.analyzeOptions.tracking_mode === "auto" && state.signals
+      ? state.signals.effective_roi
+      : null;
+    els.clearRoiBtn.classList.toggle("hidden", !state.userRoi);
     if (hasUser) {
-      els.roiStatusText.textContent = "Custom Thrower Zone set. Click Re-scan to apply.";
+      els.roiStatusText.textContent = "Custom Thrower Zone active. Click Re-scan to apply.";
+    } else if (state.analyzeOptions.tracking_mode === "full_frame") {
+      els.roiStatusText.textContent = "Full-frame tracking active (focus zone ignored).";
     } else if (autoRoi) {
       els.roiStatusText.textContent = "Auto-isolated thrower zone active.";
     } else {
@@ -710,7 +1067,7 @@
     ctx.clearRect(0, 0, rect.width, rect.height);
 
     const vr = getVideoRenderRect();
-    let box = state.userRoi;
+    let box = state.analyzeOptions.tracking_mode === "roi" ? state.userRoi : null;
     let isAuto = false;
 
     if (state.roiDragStart && state.roiDragCurrent) {
@@ -719,7 +1076,7 @@
       const x1 = Math.max(state.roiDragStart.x, state.roiDragCurrent.x);
       const y1 = Math.max(state.roiDragStart.y, state.roiDragCurrent.y);
       box = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-    } else if (!box && state.signals && state.signals.effective_roi) {
+    } else if (!box && state.analyzeOptions.tracking_mode === "auto" && state.signals && state.signals.effective_roi) {
       box = state.signals.effective_roi;
       isAuto = true;
     }
@@ -753,9 +1110,13 @@
   els.clearRoiBtn.addEventListener("click", () => {
     state.userRoi = null;
     state.analyzeOptions.roi = null;
+    if (state.analyzeOptions.tracking_mode === "roi") {
+      state.analyzeOptions.tracking_mode = "auto";
+      setSegmentedValue("trackingModeGroup", "auto");
+    }
     setDrawingRoi(false);
     updateRoiUi();
-    toast("Cleared focus zone");
+    toast("Cleared focus zone (switched back to Auto tracking)");
   });
 
   els.roiCanvas.addEventListener("pointerdown", (e) => {
@@ -796,21 +1157,95 @@
     drawRoiOverlay();
   });
 
-  // Timeline canvas
+  // Timeline canvas with zoom & pan
   const TL_PAD_X = 8;
   const TL_TOP_H = 82;
   const TL_BOT_Y = 88;
   const TL_BOT_H = 24;
 
+  function getTimelineWindow() {
+    const dur = Math.max(0.1, getEffectiveDuration());
+    const zoom = Math.max(1.0, Math.min(MAX_TIMELINE_ZOOM, state.timelineZoom));
+    const span = dur / zoom;
+    const maxStart = Math.max(0, dur - span);
+    const start = Math.max(0, Math.min(maxStart, state.timelineViewStart));
+    state.timelineViewStart = start;
+    return { dur, zoom, start, span, end: start + span, maxStart };
+  }
+
   function timeToX(t, width) {
-    const dur = state.video ? Math.max(0.1, state.video.duration) : 1;
-    return TL_PAD_X + (Math.max(0, Math.min(dur, t)) / dur) * (width - TL_PAD_X * 2);
+    const { start, span } = getTimelineWindow();
+    return TL_PAD_X + ((t - start) / Math.max(0.05, span)) * (width - TL_PAD_X * 2);
   }
 
   function xToTime(x, width) {
-    const dur = state.video ? Math.max(0.1, state.video.duration) : 1;
-    return Math.max(0, Math.min(dur, ((x - TL_PAD_X) / Math.max(1, width - TL_PAD_X * 2)) * dur));
+    const { dur, start, span } = getTimelineWindow();
+    const t = start + ((x - TL_PAD_X) / Math.max(1, width - TL_PAD_X * 2)) * span;
+    return Math.max(0, Math.min(dur, t));
   }
+
+  function updateZoomUi() {
+    const { zoom, start, maxStart } = getTimelineWindow();
+    els.zoomReadout.textContent = `${zoom.toFixed(1)}x`;
+    els.zoomResetBtn.classList.toggle("hidden", zoom <= 1.01);
+    els.timelinePanWrap.classList.toggle("hidden", zoom <= 1.01);
+    els.zoomOutBtn.disabled = zoom <= 1.01;
+    els.zoomInBtn.disabled = zoom >= MAX_TIMELINE_ZOOM - 0.01;
+    if (zoom > 1.01 && maxStart > 0) {
+      els.timelinePanSlider.value = String(Math.round((start / maxStart) * 1000));
+    } else {
+      els.timelinePanSlider.value = "0";
+    }
+  }
+
+  function setTimelineZoom(newZoom, anchorTime = null) {
+    const dur = getEffectiveDuration();
+    if (dur <= 0) return;
+    const prev = getTimelineWindow();
+    const clampedZoom = Math.max(1.0, Math.min(MAX_TIMELINE_ZOOM, newZoom));
+    const focusT = anchorTime !== null ? anchorTime : els.videoPlayer.currentTime || (prev.start + prev.span * 0.5);
+    const frac = prev.span > 0 ? Math.max(0, Math.min(1, (focusT - prev.start) / prev.span)) : 0.5;
+    const nextSpan = dur / clampedZoom;
+    state.timelineZoom = clampedZoom;
+    state.timelineViewStart = Math.max(0, Math.min(Math.max(0, dur - nextSpan), focusT - frac * nextSpan));
+    updateZoomUi();
+    drawTimeline();
+  }
+
+  els.zoomInBtn.addEventListener("click", () => setTimelineZoom(state.timelineZoom * 1.6));
+  els.zoomOutBtn.addEventListener("click", () => setTimelineZoom(state.timelineZoom / 1.6));
+  els.zoomResetBtn.addEventListener("click", () => {
+    state.timelineZoom = 1.0;
+    state.timelineViewStart = 0.0;
+    updateZoomUi();
+    drawTimeline();
+  });
+  els.timelinePanSlider.addEventListener("input", () => {
+    const { maxStart } = getTimelineWindow();
+    state.timelineViewStart = (parseFloat(els.timelinePanSlider.value) / 1000) * maxStart;
+    drawTimeline();
+  });
+  els.timelineCanvas.addEventListener(
+    "wheel",
+    (e) => {
+      if (!state.video || getEffectiveDuration() <= 0) return;
+      e.preventDefault();
+      const rect = els.timelineCanvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const anchorT = xToTime(x, rect.width);
+      if (e.shiftKey && state.timelineZoom > 1.01) {
+        const { span, maxStart } = getTimelineWindow();
+        const delta = (e.deltaY > 0 ? 1 : -1) * span * 0.15;
+        state.timelineViewStart = Math.max(0, Math.min(maxStart, state.timelineViewStart + delta));
+        updateZoomUi();
+        drawTimeline();
+      } else {
+        const factor = e.deltaY < 0 ? 1.25 : 0.8;
+        setTimelineZoom(state.timelineZoom * factor, anchorT);
+      }
+    },
+    { passive: false }
+  );
 
   function drawTimeline() {
     const canvas = els.timelineCanvas;
@@ -834,10 +1269,14 @@
     ctx.lineTo(W, TL_TOP_H + 3);
     ctx.stroke();
 
-    const dur = state.video ? state.video.duration : 0;
+    const dur = getEffectiveDuration();
     if (!dur) return;
+    const { start: viewStart, end: viewEnd } = getTimelineWindow();
 
     for (const clip of state.clips) {
+      const clipMaxEnd = Math.max(clip.end_time, clip.raw_end_time || clip.end_time);
+      if (clipMaxEnd < viewStart - 0.1 || clip.start_time > viewEnd + 0.1) continue;
+
       const x1 = timeToX(clip.start_time, W);
       const x2 = timeToX(clip.end_time, W);
       const rawX2 = timeToX(clip.raw_end_time || clip.end_time, W);
@@ -891,21 +1330,28 @@
       ctx.stroke();
       ctx.restore();
 
+      let firstIdx = 0;
+      while (firstIdx < times.length - 1 && times[firstIdx] < viewStart) firstIdx++;
+      if (firstIdx > 0) firstIdx--;
+      let lastIdx = times.length - 1;
+      while (lastIdx > firstIdx && times[lastIdx] > viewEnd) lastIdx--;
+      if (lastIdx < times.length - 1) lastIdx++;
+
       ctx.beginPath();
-      ctx.moveTo(timeToX(times[0], W), baseY);
-      for (let i = 0; i < times.length; i++) {
+      ctx.moveTo(timeToX(times[firstIdx], W), baseY);
+      for (let i = firstIdx; i <= lastIdx; i++) {
         ctx.lineTo(timeToX(times[i], W), baseY - (scores[i] || 0) * plotH);
       }
-      ctx.lineTo(timeToX(times[times.length - 1], W), baseY);
+      ctx.lineTo(timeToX(times[lastIdx], W), baseY);
       ctx.closePath();
       ctx.fillStyle = "rgba(217, 72, 59, 0.20)";
       ctx.fill();
 
       ctx.beginPath();
-      for (let i = 0; i < times.length; i++) {
+      for (let i = firstIdx; i <= lastIdx; i++) {
         const x = timeToX(times[i], W);
         const y = baseY - (scores[i] || 0) * plotH;
-        if (i === 0) ctx.moveTo(x, y);
+        if (i === firstIdx) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
       ctx.strokeStyle = "#d9483b";
@@ -916,7 +1362,7 @@
       if (enabled.length && state.signals.gesture_scores) {
         const gBase = TL_BOT_Y + TL_BOT_H - 2;
         ctx.beginPath();
-        for (let i = 0; i < times.length; i++) {
+        for (let i = firstIdx; i <= lastIdx; i++) {
           let mv = 0;
           for (const g of enabled) {
             const arr = state.signals.gesture_scores[g];
@@ -924,7 +1370,7 @@
           }
           const x = timeToX(times[i], W);
           const y = gBase - mv * 16;
-          if (i === 0) ctx.moveTo(x, y);
+          if (i === firstIdx) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }
         ctx.strokeStyle = "rgba(216, 154, 68, 0.78)";
@@ -934,30 +1380,80 @@
     }
 
     const playX = timeToX(els.videoPlayer.currentTime || 0, W);
-    ctx.strokeStyle = "#eef2f5";
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.moveTo(playX, 0);
-    ctx.lineTo(playX, H);
-    ctx.stroke();
+    if (playX >= TL_PAD_X - 2 && playX <= W - TL_PAD_X + 2) {
+      ctx.strokeStyle = "#eef2f5";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(playX, 0);
+      ctx.lineTo(playX, H);
+      ctx.stroke();
 
-    ctx.fillStyle = "#d9483b";
-    ctx.beginPath();
-    ctx.moveTo(playX - 4.5, 0);
-    ctx.lineTo(playX + 4.5, 0);
-    ctx.lineTo(playX, 6);
-    ctx.closePath();
-    ctx.fill();
+      ctx.fillStyle = "#d9483b";
+      ctx.beginPath();
+      ctx.moveTo(playX - 4.5, 0);
+      ctx.lineTo(playX + 4.5, 0);
+      ctx.lineTo(playX, 6);
+      ctx.closePath();
+      ctx.fill();
+    }
   }
 
+  /**
+   * Nearest-edge hit test prioritizing the active clip and choosing the closest eligible edge.
+   */
   function findTimelineHit(x, width) {
-    for (const clip of state.clips) {
+    const HIT_PX = 9;
+    let best = null;
+    const ordered = [...state.clips].sort((a, b) =>
+      a.id === state.activeClipId ? -1 : b.id === state.activeClipId ? 1 : 0
+    );
+
+    for (const clip of ordered) {
       const x1 = timeToX(clip.start_time, width);
       const x2 = timeToX(clip.end_time, width);
-      if (Math.abs(x - x1) <= 8) return { type: "start", clipId: clip.id };
-      if (Math.abs(x - x2) <= 8) return { type: "end", clipId: clip.id };
+      const dStart = Math.abs(x - x1);
+      const dEnd = Math.abs(x - x2);
+      const activeBonus = clip.id === state.activeClipId ? -2.5 : 0;
+
+      if (dStart <= HIT_PX) {
+        // If both edges are packed closely, prefer end when pointer is right of midpoint
+        const score = dStart + activeBonus + (dStart === dEnd && x > (x1 + x2) * 0.5 ? 0.5 : 0);
+        if (!best || score < best.score) {
+          best = { type: "start", clipId: clip.id, score };
+        }
+      }
+      if (dEnd <= HIT_PX) {
+        const score = dEnd + activeBonus + (dStart === dEnd && x <= (x1 + x2) * 0.5 ? 0.5 : 0);
+        if (!best || score < best.score) {
+          best = { type: "end", clipId: clip.id, score };
+        }
+      }
     }
-    return { type: "scrub", clipId: null };
+    return best ? { type: best.type, clipId: best.clipId } : { type: "scrub", clipId: null };
+  }
+
+  function scheduleDragSeek(targetSec) {
+    state.pendingDragSeekTime = targetSec;
+    if (state.dragSeekRaf !== null) return;
+    state.dragSeekRaf = requestAnimationFrame(() => {
+      state.dragSeekRaf = null;
+      if (state.pendingDragSeekTime !== null) {
+        const t = state.pendingDragSeekTime;
+        state.pendingDragSeekTime = null;
+        seekTo(t);
+      }
+    });
+  }
+
+  function updateActiveClipRowInPlace(clip) {
+    const row = els.clipList.querySelector(`[data-clip-id="${CSS.escape(clip.id)}"]`);
+    if (row) {
+      const timesEl = row.querySelector(".clip-times");
+      const durEl = row.querySelector(".clip-meta");
+      if (timesEl) timesEl.textContent = `${formatTime(clip.start_time)} to ${formatTime(clip.end_time)}`;
+      if (durEl) durEl.textContent = `${Math.max(0, clip.end_time - clip.start_time).toFixed(1)}s`;
+    }
+    syncActiveClipBar();
   }
 
   els.timelineCanvas.addEventListener("pointerdown", (e) => {
@@ -966,7 +1462,7 @@
     const rect = els.timelineCanvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const hit = findTimelineHit(x, rect.width);
-    state.timelineDrag = hit;
+    state.timelineDrag = { ...hit, pushedUndo: false };
 
     if (hit.type === "scrub") {
       const t = xToTime(x, rect.width);
@@ -990,20 +1486,26 @@
 
     if (state.timelineDrag) {
       if (state.timelineDrag.type === "scrub") {
-        seekTo(t);
+        scheduleDragSeek(t);
       } else {
         const clip = state.clips.find((c) => c.id === state.timelineDrag.clipId);
         if (clip) {
+          if (!state.timelineDrag.pushedUndo) {
+            pushUndoSnapshot();
+            state.timelineDrag.pushedUndo = true;
+          }
+          const maxDur = getEffectiveDuration();
           if (state.timelineDrag.type === "start") {
-            clip.start_time = +Math.min(clip.end_time - 0.25, Math.max(0, t)).toFixed(3);
+            clip.start_time = +Math.min(clip.end_time - 0.2, Math.max(0, t)).toFixed(3);
           } else {
-            clip.end_time = +Math.max(clip.start_time + 0.25, Math.min(state.video.duration, t)).toFixed(3);
+            const hi = maxDur > 0 ? Math.min(maxDur, t) : t;
+            clip.end_time = +Math.max(clip.start_time + 0.2, hi).toFixed(3);
             clip.gesture_trimmed = false;
           }
           clip.manual_trim = true;
           clip.manual_override = true;
-          seekTo(state.timelineDrag.type === "start" ? clip.start_time : clip.end_time);
-          renderClips();
+          updateActiveClipRowInPlace(clip);
+          scheduleDragSeek(state.timelineDrag.type === "start" ? clip.start_time : clip.end_time);
         }
       }
       return;
@@ -1026,8 +1528,17 @@
     els.timelineTooltip.style.left = `${Math.max(8, Math.min(rect.width - tipW - 8, x + 10))}px`;
   });
 
-  els.timelineCanvas.addEventListener("pointerup", () => (state.timelineDrag = null));
-  els.timelineCanvas.addEventListener("pointercancel", () => (state.timelineDrag = null));
+  function finishTimelineDrag() {
+    if (!state.timelineDrag) return;
+    const wasEdge = state.timelineDrag.type !== "scrub";
+    state.timelineDrag = null;
+    if (wasEdge) {
+      renderClips();
+      drawTimeline();
+    }
+  }
+  els.timelineCanvas.addEventListener("pointerup", finishTimelineDrag);
+  els.timelineCanvas.addEventListener("pointercancel", finishTimelineDrag);
   els.timelineCanvas.addEventListener("pointerleave", () => {
     if (!state.timelineDrag) els.timelineTooltip.classList.add("hidden");
   });
@@ -1040,17 +1551,87 @@
     }
     const count =
       state.exportOptions.clip_scope === "highlights_only"
-        ? state.clips.filter((c) => c.is_highlight && c.kept).length ||
-          state.clips.filter((c) => c.is_highlight).length
+        ? state.clips.filter((c) => c.is_highlight && c.kept).length
         : state.clips.filter((c) => c.kept).length;
+    if (state.exportActive) {
+      els.exportBtn.disabled = true;
+      els.exportBtn.textContent = "Exporting...";
+      return;
+    }
     els.exportBtn.disabled = count === 0;
     els.exportBtn.textContent = count > 0 ? `Export (${count} clip${count === 1 ? "" : "s"})` : "Export clips";
   }
+
+  function syncActiveClipBar() {
+    const active = state.clips.find((c) => c.id === state.activeClipId);
+    if (!active) {
+      els.activeClipBar.classList.add("hidden");
+      return;
+    }
+    els.activeClipBar.classList.remove("hidden");
+    els.activeClipLabel.textContent = `Throw #${active.index}`;
+    if (document.activeElement !== els.clipStartInput) {
+      els.clipStartInput.value = active.start_time.toFixed(2);
+    }
+    if (document.activeElement !== els.clipEndInput) {
+      els.clipEndInput.value = active.end_time.toFixed(2);
+    }
+    const canReset = Boolean(active.manual_trim && !String(active.id).startsWith("manual-"));
+    els.resetTrimBtn.classList.toggle("hidden", !canReset);
+  }
+
+  function applyNumericTrim(side, rawVal) {
+    const active = state.clips.find((c) => c.id === state.activeClipId);
+    if (!active) return;
+    const parsed = parseFloat(rawVal);
+    if (!Number.isFinite(parsed)) {
+      syncActiveClipBar();
+      return;
+    }
+    const maxDur = getEffectiveDuration();
+    pushUndoSnapshot();
+    if (side === "start") {
+      active.start_time = +Math.max(0, Math.min(active.end_time - 0.15, parsed)).toFixed(3);
+    } else {
+      const upper = maxDur > 0 ? Math.min(maxDur, parsed) : parsed;
+      active.end_time = +Math.max(active.start_time + 0.15, upper).toFixed(3);
+      active.gesture_trimmed = false;
+    }
+    active.manual_trim = true;
+    active.manual_override = true;
+    seekTo(side === "start" ? active.start_time : active.end_time);
+    renderClips();
+    drawTimeline();
+  }
+
+  els.clipStartInput.addEventListener("change", (e) => applyNumericTrim("start", e.target.value));
+  els.clipEndInput.addEventListener("change", (e) => applyNumericTrim("end", e.target.value));
+  els.setInNowBtn.addEventListener("click", () => {
+    if (!state.video) return;
+    applyNumericTrim("start", els.videoPlayer.currentTime || 0);
+  });
+  els.setOutNowBtn.addEventListener("click", () => {
+    if (!state.video) return;
+    applyNumericTrim("end", els.videoPlayer.currentTime || 0);
+  });
+  els.resetTrimBtn.addEventListener("click", () => {
+    const active = state.clips.find((c) => c.id === state.activeClipId);
+    if (!active) return;
+    pushUndoSnapshot();
+    active.start_time = active.raw_start_time ?? active.start_time;
+    active.end_time = active.raw_end_time ?? active.end_time;
+    active.manual_trim = false;
+    active.manual_override = Boolean(active.manual_kept);
+    renderClips();
+    drawTimeline();
+    scheduleReslice();
+  });
 
   function renderClips() {
     const kept = state.clips.filter((c) => c.kept).length;
     els.clipCountSummary.textContent = state.clips.length ? `${kept}/${state.clips.length}` : "0";
     updateExportButtonState();
+    syncActiveClipBar();
 
     els.clipList.textContent = "";
     if (!state.clips.length) {
@@ -1065,6 +1646,7 @@
 
     for (const clip of state.clips) {
       const row = document.createElement("div");
+      row.dataset.clipId = clip.id;
       row.className = `clip-row ${clip.kept ? "kept" : "skipped"} ${clip.id === state.activeClipId ? "active" : ""}`;
 
       const idxEl = document.createElement("div");
@@ -1100,7 +1682,9 @@
       keepBtn.textContent = clip.kept ? "Keep" : "Skip";
       keepBtn.addEventListener("click", (e) => {
         e.stopPropagation();
+        pushUndoSnapshot();
         clip.kept = !clip.kept;
+        clip.manual_kept = true;
         clip.manual_override = true;
         updateTimelineStats();
         renderClips();
@@ -1108,15 +1692,19 @@
       });
       ctrlsEl.appendChild(keepBtn);
 
-      if (clip.id.startsWith("manual-")) {
+      if (String(clip.id).startsWith("manual-")) {
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "btn btn-subtle";
         delBtn.textContent = "Remove";
         delBtn.addEventListener("click", (e) => {
           e.stopPropagation();
+          pushUndoSnapshot();
           state.clips = state.clips.filter((c) => c.id !== clip.id);
           state.clips.forEach((c, i) => (c.index = i + 1));
+          if (state.activeClipId === clip.id) {
+            state.activeClipId = state.clips.length ? state.clips[0].id : null;
+          }
           updateTimelineStats();
           renderClips();
           drawTimeline();
@@ -1130,7 +1718,9 @@
         state.activeClipId = clip.id;
         state.clipPlaybackStopAt = clip.end_time;
         seekTo(clip.start_time);
-        els.videoPlayer.play().catch(() => {});
+        els.videoPlayer.play().catch((err) => {
+          showMediaAlert(`Playback failed: ${err && err.message ? err.message : "Unsupported media format."}`);
+        });
         renderClips();
         drawTimeline();
       };
@@ -1148,9 +1738,11 @@
 
   els.addManualClipBtn.addEventListener("click", () => {
     if (!state.video) return;
+    pushUndoSnapshot();
     const t = els.videoPlayer.currentTime || 0;
+    const dur = getEffectiveDuration();
     const start = +Math.max(0, t - 1.2).toFixed(3);
-    const end = +Math.min(state.video.duration, t + 1.2).toFixed(3);
+    const end = dur > 0 ? +Math.min(dur, Math.max(start + 0.4, t + 1.2)).toFixed(3) : +(t + 1.2).toFixed(3);
     const clip = {
       id: `manual-${state.manualCounter++}`,
       index: state.clips.length + 1,
@@ -1164,6 +1756,8 @@
       is_highlight: false,
       gesture_trimmed: false,
       kept: true,
+      manual_trim: true,
+      manual_kept: true,
       manual_override: true,
     };
     state.clips.push(clip);
@@ -1175,14 +1769,27 @@
     drawTimeline();
   });
 
+  els.undoClipsBtn.addEventListener("click", undoLastClipEdit);
   els.keepAllBtn.addEventListener("click", () => {
-    state.clips.forEach((c) => (c.kept = true));
+    if (!state.clips.length) return;
+    pushUndoSnapshot();
+    state.clips.forEach((c) => {
+      c.kept = true;
+      c.manual_kept = true;
+      c.manual_override = true;
+    });
     updateTimelineStats();
     renderClips();
     drawTimeline();
   });
   els.skipAllBtn.addEventListener("click", () => {
-    state.clips.forEach((c) => (c.kept = false));
+    if (!state.clips.length) return;
+    pushUndoSnapshot();
+    state.clips.forEach((c) => {
+      c.kept = false;
+      c.manual_kept = true;
+      c.manual_override = true;
+    });
     updateTimelineStats();
     renderClips();
     drawTimeline();
@@ -1191,9 +1798,16 @@
   // Rail bindings
   setupSegmented("trackingModeGroup", (v) => {
     state.analyzeOptions.tracking_mode = v;
-    if (v === "roi" && !state.userRoi && state.video) {
-      setDrawingRoi(true);
+    if (v === "roi") {
+      state.analyzeOptions.roi = state.userRoi;
+      if (!state.userRoi && state.video) {
+        setDrawingRoi(true);
+      }
+    } else {
+      state.analyzeOptions.roi = null;
+      setDrawingRoi(false);
     }
+    updateRoiUi();
   });
   setupSegmented("backendGroup", (v) => (state.analyzeOptions.detection_backend = v));
   $("useAudioToggle").addEventListener("change", (e) => (state.analyzeOptions.use_audio = e.target.checked));
@@ -1257,7 +1871,7 @@
   $("filenamePrefixInput").addEventListener("input", (e) => (state.exportOptions.filename_prefix = e.target.value));
 
   els.exportBtn.addEventListener("click", async () => {
-    if (!state.sessionId) return;
+    if (!state.sessionId || state.exportActive) return;
     const activeSid = state.sessionId;
     clearTimeout(state.exportPollTimer);
     const body = {
@@ -1278,9 +1892,11 @@
       })),
     };
 
-    els.exportBtn.disabled = true;
+    state.exportActive = true;
+    updateExportButtonState();
     els.exportResults.classList.add("hidden");
     els.exportProgress.classList.remove("hidden");
+    els.cancelExportBtn.classList.remove("hidden");
     els.exportProgressText.textContent = "Exporting...";
     els.exportProgressPct.textContent = "0%";
     els.exportProgressFill.style.width = "4%";
@@ -1291,23 +1907,40 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
+      state.activeExportJobId = job.job_id;
 
       const poll = async () => {
-        if (state.sessionId !== activeSid) return;
+        if (state.sessionId !== activeSid || state.activeExportJobId !== job.job_id) return;
         try {
           const st = await api(`/api/export-jobs/${job.job_id}`);
-          if (state.sessionId !== activeSid) return;
+          if (state.sessionId !== activeSid || state.activeExportJobId !== job.job_id) return;
           const pct = Math.round((st.progress || 0) * 100);
           els.exportProgressText.textContent = st.message || "Exporting...";
           els.exportProgressPct.textContent = `${pct}%`;
           els.exportProgressFill.style.width = `${Math.max(4, pct)}%`;
 
           if (st.status === "completed") {
+            state.exportActive = false;
+            state.activeExportJobId = null;
             els.exportProgress.classList.add("hidden");
+            els.cancelExportBtn.classList.add("hidden");
             updateExportButtonState();
             els.exportResults.classList.remove("hidden");
             els.exportSummaryTitle.textContent = `Exported ${st.files.length} file(s) (${st.encoder_used})`;
             els.exportOutputDirText.textContent = st.output_dir;
+
+            els.exportWarningsList.textContent = "";
+            if (Array.isArray(st.warnings) && st.warnings.length) {
+              for (const w of st.warnings) {
+                const li = document.createElement("li");
+                li.textContent = w;
+                els.exportWarningsList.appendChild(li);
+              }
+              els.exportWarningsList.classList.remove("hidden");
+            } else {
+              els.exportWarningsList.classList.add("hidden");
+            }
+
             els.exportFileList.textContent = "";
             for (const f of st.files) {
               const li = document.createElement("li");
@@ -1317,28 +1950,41 @@
               a.textContent = f.filename;
               const meta = document.createElement("span");
               meta.className = "section-meta";
-              meta.textContent = `${f.duration.toFixed(1)}s · ${formatBytes(f.size_bytes)}`;
+              const kfNote = f.keyframe_adjusted ? " · keyframe" : "";
+              meta.textContent = `${f.duration.toFixed(1)}s · ${formatBytes(f.size_bytes)}${kfNote}`;
               li.append(a, meta);
               els.exportFileList.appendChild(li);
             }
             toast(`Exported ${st.files.length} file(s)`, "success");
-          } else if (st.status === "failed") {
+          } else if (st.status === "failed" || st.status === "cancelled") {
+            state.exportActive = false;
+            state.activeExportJobId = null;
             els.exportProgress.classList.add("hidden");
+            els.cancelExportBtn.classList.add("hidden");
             updateExportButtonState();
-            toast(st.error || "Export failed", "error");
+            toast(
+              st.status === "cancelled" ? "Export cancelled" : st.error || "Export failed",
+              st.status === "cancelled" ? "info" : "error"
+            );
           } else {
             state.exportPollTimer = setTimeout(poll, 300);
           }
         } catch (err) {
-          if (state.sessionId !== activeSid) return;
+          if (state.sessionId !== activeSid || state.activeExportJobId !== job.job_id) return;
+          state.exportActive = false;
+          state.activeExportJobId = null;
           els.exportProgress.classList.add("hidden");
+          els.cancelExportBtn.classList.add("hidden");
           updateExportButtonState();
           toast(err.message || "Lost connection while exporting", "error");
         }
       };
       state.exportPollTimer = setTimeout(poll, 250);
     } catch (err) {
+      state.exportActive = false;
+      state.activeExportJobId = null;
       els.exportProgress.classList.add("hidden");
+      els.cancelExportBtn.classList.add("hidden");
       updateExportButtonState();
       toast(err.message || "Export failed", "error");
     }
@@ -1397,7 +2043,6 @@
         btn.addEventListener("click", () => loadBrowser(d.path));
         els.browserList.appendChild(btn);
       }
-      // Server already sorts newest videos first
       for (const v of data.videos) {
         const btn = document.createElement("button");
         btn.type = "button";
@@ -1477,16 +2122,23 @@
     if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
     if (!state.video) return;
 
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      undoLastClipEdit();
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+
     if (e.code === "Space") {
       if (["BUTTON", "SUMMARY", "A"].includes(tag)) return;
       e.preventDefault();
       togglePlay();
     } else if (e.key === "ArrowLeft") {
       e.preventDefault();
-      seekTo((els.videoPlayer.currentTime || 0) - (e.shiftKey ? 1.0 : 1 / Math.min(60, state.video.fps || 30)));
+      seekTo((els.videoPlayer.currentTime || 0) - (e.shiftKey ? 1.0 : getPreviewFrameStep()));
     } else if (e.key === "ArrowRight") {
       e.preventDefault();
-      seekTo((els.videoPlayer.currentTime || 0) + (e.shiftKey ? 1.0 : 1 / Math.min(60, state.video.fps || 30)));
+      seekTo((els.videoPlayer.currentTime || 0) + (e.shiftKey ? 1.0 : getPreviewFrameStep()));
     } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       if (!state.clips.length) return;
       e.preventDefault();
@@ -1499,12 +2151,18 @@
     } else if (e.key.toLowerCase() === "k") {
       const active = state.clips.find((c) => c.id === state.activeClipId);
       if (active) {
+        pushUndoSnapshot();
         active.kept = !active.kept;
+        active.manual_kept = true;
         active.manual_override = true;
         updateTimelineStats();
         renderClips();
         drawTimeline();
       }
+    } else if (e.key.toLowerCase() === "i") {
+      applyNumericTrim("start", els.videoPlayer.currentTime || 0);
+    } else if (e.key.toLowerCase() === "o") {
+      applyNumericTrim("end", els.videoPlayer.currentTime || 0);
     }
   });
 
@@ -1524,6 +2182,9 @@
       if (params.get("autoAnalyze") === "1") runAnalysis();
     }
   }
+
+  // Pure helper exports for automated unit verification
+  window.__throwtrimHelpers = { reconcileClips };
 
   init();
 })();
